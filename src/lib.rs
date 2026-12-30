@@ -4,6 +4,7 @@ pub mod camera;
 pub mod client;
 pub mod config;
 pub mod hap;
+pub mod hds;
 pub mod media;
 pub mod motion;
 pub mod net;
@@ -47,11 +48,23 @@ pub async fn run(
     let (rtcp, rtcp_socket) = camera::stream::Rtcp::bind(config.homekit.stream_address)
         .await
         .with_context(|| format!("listening on {} for streams", config.homekit.stream_address))?;
+    // The data stream listens on the same port, over TCP.
+    let data_stream_address =
+        std::net::SocketAddr::new(config.homekit.stream_address.ip(), rtcp.port());
+    let data_stream_listener = net::tcp_listener(data_stream_address)
+        .with_context(|| format!("listening on {data_stream_address} for the data stream"))?;
+    let data_stream = hds::Server::new(rtcp.port());
     tracing::info!(address = %config.homekit.stream_address, port = rtcp.port(), "listening for streams");
     let mut cameras = Vec::new();
     let mut streams = Vec::new();
+    let mut recorders = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(rtcp.clone().listen(rtcp_socket, shutdown.clone()));
+    tasks.spawn(
+        data_stream
+            .clone()
+            .listen(data_stream_listener, shutdown.clone()),
+    );
     for (i, cfg) in config.cameras.iter().enumerate() {
         let camera = camera::Camera::start(cfg.clone(), http.clone(), shutdown.clone());
         let streaming = camera::stream::Streaming::new(
@@ -61,7 +74,23 @@ pub async fn run(
             camera.sources.clone(),
             shutdown.clone(),
         );
-        let db = camera::accessory::database(&camera, &streaming);
+        let recording_path = state_dir.join(format!("{}-recording.json", cfg.id));
+        let (connections, connected) = tokio::sync::mpsc::channel(4);
+        let recording = camera::accessory::Recording {
+            settings: camera::recording::Settings::load(&recording_path),
+            data_stream: data_stream.clone(),
+            connections,
+        };
+        let db = camera::accessory::database(&camera, &streaming, Some(recording));
+        recorders.extend(camera::recording::Recorder::start(
+            cfg.clone(),
+            config.ffmpeg.clone(),
+            camera.sources.clone(),
+            db.clone(),
+            recording_path,
+            connected,
+            shutdown.clone(),
+        ));
         let mut store = hap::store::Store::open(&state_dir, &cfg.id)
             .with_context(|| format!("loading pairing state for camera {}", cfg.id))?;
         store.track_database(db.shape_hash())?;
@@ -126,6 +155,12 @@ pub async fn run(
             streams
                 .into_iter()
                 .map(|s| async move { s.stopped().await }),
+        )
+        .await;
+        futures_join_all(
+            recorders
+                .into_iter()
+                .map(|r| async move { r.stopped().await }),
         )
         .await;
         while tasks.join_next().await.is_some() {}

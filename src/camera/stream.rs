@@ -441,23 +441,16 @@ impl Rtcp {
 
 /// The SupportedVideoStreamConfiguration value: H.264 at every offered size.
 pub fn supported_video() -> Value {
-    let codec_params = list(Writer::new(), 1, [0u8, 1, 2].map(|profile| vec![profile]));
-    let codec_params = list(codec_params, 2, [0u8, 1, 2].map(|level| vec![level])).u8(3, 0);
+    let codec_params = Writer::new()
+        .list(1, [0u8, 1, 2].map(|profile| vec![profile]))
+        .list(2, [0u8, 1, 2].map(|level| vec![level]))
+        .u8(3, 0);
     let attributes = RESOLUTIONS.map(|(w, h)| Writer::new().u16(1, w).u16(2, h).u8(3, 30).finish());
-    let config = list(Writer::new().u8(1, 0).tlv(2, codec_params), 3, attributes);
+    let config = Writer::new()
+        .u8(1, 0)
+        .tlv(2, codec_params)
+        .list(3, attributes);
     b64(Writer::new().tlv(1, config).finish())
-}
-
-/// Adds `values` as the entries of a list of `kind`, with separators between them: Apple reads
-/// consecutive items of one type as a single value split into pieces.
-fn list(mut w: Writer, kind: u8, values: impl IntoIterator<Item = Vec<u8>>) -> Writer {
-    for (i, value) in values.into_iter().enumerate() {
-        if i > 0 {
-            w = w.separator();
-        }
-        w = w.bytes(kind, &value);
-    }
-    w
 }
 
 /// The SupportedAudioStreamConfiguration value. HomeKit insists on one; the bridge sends no

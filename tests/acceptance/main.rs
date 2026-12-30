@@ -8,5 +8,6 @@ mod live;
 mod motion;
 mod onvif;
 mod pairing;
+mod recording;
 mod snapshot;
 mod startup;

@@ -457,6 +457,11 @@ impl Database {
         }
     }
 
+    /// The stored value of `iid`, or null.
+    pub fn value(&self, iid: u64) -> Value {
+        self.stored(iid)
+    }
+
     fn stored(&self, iid: u64) -> Value {
         self.values
             .lock()

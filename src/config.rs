@@ -48,8 +48,9 @@ pub struct HomeKit {
     pub bind: IpAddr,
     /// Camera `i` (from 0) listens on `base_port + i`, unless it sets `port`.
     pub base_port: u16,
-    /// Where streams listen: UDP for the RTCP controllers send back during live view, shared by
-    /// every stream, and later TCP for HomeKit Data Stream. A firewall must let it in.
+    /// Where streams listen, shared by every camera: UDP for the RTCP controllers send back
+    /// during live view, and TCP for the HomeKit Data Stream that recordings go over. A firewall
+    /// must let both in.
     pub stream_address: SocketAddr,
     /// Advertise the accessories over mDNS. Only tests turn this off.
     pub mdns: bool,

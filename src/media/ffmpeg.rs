@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::process::{ExitStatus, Stdio};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, HwAccel};
@@ -46,7 +46,7 @@ impl Level {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Level::L3_1 => "3.1",
             Level::L3_2 => "3.2",
@@ -76,98 +76,42 @@ pub struct Live {
     pub target: SocketAddr,
 }
 
+/// A recording for HomeKit Secure Video: H.264 in fragmented MP4, read from fragmented MP4.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recording {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub bitrate_kbps: u32,
+    pub profile: Profile,
+    pub level: Level,
+    /// How often a keyframe starts a new fragment.
+    pub keyframe_interval: std::time::Duration,
+    /// Silent AAC-LC at this sample rate and bitrate, for a recording that wants audio from a
+    /// camera that has none.
+    pub silent_audio: Option<(u32, u32)>,
+}
+
 /// The ffmpeg arguments for `live`.
 pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
     use base64::Engine;
-    let mut a: Vec<String> = [
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-nostdin",
-        "-nostats",
-    ]
-    .map(String::from)
-    .to_vec();
-    if live.input.starts_with("rtsp") {
-        a.extend(["-rtsp_transport", "tcp"].map(String::from));
-    }
+    let mut a = quiet(true);
+    a.extend(input_flags(&live.input));
     a.extend(["-fflags", "nobuffer", "-flags", "low_delay"].map(String::from));
-    if hwaccel == HwAccel::Vaapi {
-        a.extend(
-            [
-                "-hwaccel",
-                "vaapi",
-                "-hwaccel_device",
-                "/dev/dri/renderD128",
-                "-hwaccel_output_format",
-                "vaapi",
-            ]
-            .map(String::from),
-        );
-    }
+    a.extend(decode_flags(hwaccel));
     a.extend(["-i".to_string(), live.input.clone()]);
     a.extend(["-map", "0:v:0", "-an", "-sn", "-dn"].map(String::from));
-    let (w, h) = (live.width, live.height);
-    match hwaccel {
-        HwAccel::None => {
-            let profile = match live.profile {
-                Profile::Baseline => "baseline",
-                Profile::Main => "main",
-                Profile::High => "high",
-            };
-            a.extend([
-                "-vf".into(),
-                format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2"),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-c:v".into(),
-                "libx264".into(),
-                // `ultrafast` drops CABAC, which makes every stream Baseline whatever HomeKit
-                // asked for and costs quality at HomeKit's low bitrates.
-                "-preset".into(),
-                "superfast".into(),
-                "-tune".into(),
-                "zerolatency".into(),
-                "-profile:v".into(),
-                profile.into(),
-            ]);
-        }
-        HwAccel::Vaapi => {
-            let profile = match live.profile {
-                Profile::Baseline => "constrained_baseline",
-                Profile::Main => "main",
-                Profile::High => "high",
-            };
-            a.extend([
-                "-vf".into(),
-                format!(
-                    "scale_vaapi=w={w}:h={h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
-                ),
-                "-c:v".into(),
-                "h264_vaapi".into(),
-                "-profile:v".into(),
-                profile.into(),
-            ]);
-        }
-    }
+    a.extend(encode(
+        hwaccel,
+        live.width,
+        live.height,
+        Fit::Within,
+        live.profile,
+    ));
     let fps = live.fps.max(1);
-    let kbps = live.bitrate_kbps.max(100);
+    let kbps = u32::from(live.bitrate_kbps.max(100));
+    a.extend(rate(live.level, fps, u32::from(fps) * 2, kbps));
     a.extend([
-        "-level:v".into(),
-        live.level.as_str().into(),
-        "-r".into(),
-        fps.to_string(),
-        // A keyframe every two seconds lets the Home app start showing the stream quickly.
-        "-g".into(),
-        (u32::from(fps) * 2).to_string(),
-        "-bf".into(),
-        "0".into(),
-        "-b:v".into(),
-        format!("{kbps}k"),
-        "-maxrate".into(),
-        format!("{kbps}k"),
-        "-bufsize".into(),
-        format!("{}k", u32::from(kbps) * 2),
         "-payload_type".into(),
         live.payload_type.to_string(),
         "-ssrc".into(),
@@ -189,6 +133,276 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
     a
 }
 
+/// The ffmpeg arguments for the prebuffer: the camera's video, untouched, as fragmented MP4 on
+/// stdout, a fragment at each of the camera's keyframes.
+pub fn prebuffer_args(input: &str) -> Vec<String> {
+    let mut a = quiet(true);
+    a.extend(input_flags(input));
+    a.extend(["-i".to_string(), input.to_string()]);
+    a.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy"].map(String::from));
+    a.extend(fragmented_mp4());
+    a
+}
+
+/// The ffmpeg arguments for a recording: fragmented MP4 from the prebuffer on stdin, encoded as
+/// HomeKit asked, as fragmented MP4 on stdout.
+pub fn recording_args(hwaccel: HwAccel, r: &Recording) -> Vec<String> {
+    // Not `-nostdin`: stdin is the input.
+    let mut a = quiet(false);
+    a.extend(decode_flags(hwaccel));
+    a.extend(["-f", "mp4", "-i", "pipe:0"].map(String::from));
+    if let Some((rate, _)) = r.silent_audio {
+        a.extend([
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("anullsrc=r={rate}:cl=mono"),
+        ]);
+    }
+    a.extend(["-map", "0:v:0"].map(String::from));
+    if r.silent_audio.is_some() {
+        a.extend(["-map", "1:a:0"].map(String::from));
+    }
+    a.extend(encode(hwaccel, r.width, r.height, Fit::Exact, r.profile));
+    let fps = r.fps.max(1);
+    let keyframe_secs = r.keyframe_interval.as_secs_f64().max(0.5);
+    let gop = (f64::from(fps) * keyframe_secs).round().max(1.0) as u32;
+    a.extend(rate(r.level, fps, gop, r.bitrate_kbps.max(100)));
+    a.extend([
+        "-force_key_frames".into(),
+        format!("expr:gte(t,n_forced*{keyframe_secs})"),
+    ]);
+    if let Some((rate, kbps)) = r.silent_audio {
+        a.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-profile:a".into(),
+            "aac_low".into(),
+            "-ar".into(),
+            rate.to_string(),
+            "-ac".into(),
+            "1".into(),
+            "-b:a".into(),
+            format!("{kbps}k"),
+            // The silence never ends: stop with the video.
+            "-shortest".into(),
+        ]);
+    }
+    a.extend(fragmented_mp4());
+    a
+}
+
+fn quiet(nostdin: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostats"]
+        .map(String::from)
+        .to_vec();
+    if nostdin {
+        a.push("-nostdin".into());
+    }
+    a
+}
+
+fn input_flags(input: &str) -> Vec<String> {
+    if input.starts_with("rtsp") {
+        ["-rtsp_transport", "tcp"].map(String::from).to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+fn decode_flags(hwaccel: HwAccel) -> Vec<String> {
+    match hwaccel {
+        HwAccel::None => Vec::new(),
+        HwAccel::Vaapi => [
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            "/dev/dri/renderD128",
+            "-hwaccel_output_format",
+            "vaapi",
+        ]
+        .map(String::from)
+        .to_vec(),
+    }
+}
+
+/// How a picture is scaled to the size asked for.
+#[derive(Clone, Copy)]
+enum Fit {
+    /// Keeps its shape, inside the size.
+    Within,
+    /// Exactly the size: recordings must match the configuration HomeKit chose.
+    Exact,
+}
+
+/// Scaling and the H.264 encoder.
+fn encode(hwaccel: HwAccel, w: u16, h: u16, fit: Fit, profile: Profile) -> Vec<String> {
+    let fit = match fit {
+        Fit::Within => ":force_original_aspect_ratio=decrease:force_divisible_by=2",
+        Fit::Exact => "",
+    };
+    match hwaccel {
+        HwAccel::None => {
+            let profile = match profile {
+                Profile::Baseline => "baseline",
+                Profile::Main => "main",
+                Profile::High => "high",
+            };
+            vec![
+                "-vf".into(),
+                format!("scale={w}:{h}{fit}"),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                // `ultrafast` drops CABAC, which makes every stream Baseline whatever HomeKit
+                // asked for and costs quality at HomeKit's low bitrates.
+                "-preset".into(),
+                "superfast".into(),
+                // Without it, x264's frame threads and lookahead hold back seconds of video: a
+                // live stream starts late, and a recording's first fragment waits for frames
+                // long after its prebuffer.
+                "-tune".into(),
+                "zerolatency".into(),
+                "-profile:v".into(),
+                profile.into(),
+            ]
+        }
+        HwAccel::Vaapi => {
+            let profile = match profile {
+                Profile::Baseline => "constrained_baseline",
+                Profile::Main => "main",
+                Profile::High => "high",
+            };
+            vec![
+                "-vf".into(),
+                format!("scale_vaapi=w={w}:h={h}{fit}"),
+                "-c:v".into(),
+                "h264_vaapi".into(),
+                "-profile:v".into(),
+                profile.into(),
+            ]
+        }
+    }
+}
+
+/// Level, frame rate, keyframe interval and bitrate.
+fn rate(level: Level, fps: u8, gop: u32, kbps: u32) -> Vec<String> {
+    vec![
+        "-level:v".into(),
+        level.as_str().into(),
+        "-r".into(),
+        fps.to_string(),
+        "-g".into(),
+        gop.to_string(),
+        "-bf".into(),
+        "0".into(),
+        "-b:v".into(),
+        format!("{kbps}k"),
+        "-maxrate".into(),
+        format!("{kbps}k"),
+        "-bufsize".into(),
+        format!("{}k", kbps * 2),
+    ]
+}
+
+fn fragmented_mp4() -> Vec<String> {
+    [
+        "-f",
+        "mp4",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        // Each fragment leaves as soon as it is complete.
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// A running ffmpeg, which dies when dropped.
+pub struct Process {
+    child: Child,
+    lines: Option<tokio::io::Lines<BufReader<ChildStderr>>>,
+    secrets: Vec<String>,
+    camera: String,
+    job: &'static str,
+}
+
+impl Process {
+    /// Starts ffmpeg with `args`, with stdin and stdout piped if asked for. What it writes to
+    /// stderr is logged, with every one of `secrets` masked.
+    pub fn spawn(
+        ffmpeg: &config::Ffmpeg,
+        args: &[String],
+        pipes: Pipes,
+        secrets: &[&str],
+        camera: &str,
+        job: &'static str,
+    ) -> std::io::Result<Self> {
+        let piped = |on: bool| if on { Stdio::piped() } else { Stdio::null() };
+        let mut child = Command::new(&ffmpeg.path)
+            .args(args)
+            .stdin(piped(pipes.stdin))
+            .stdout(piped(pipes.stdout))
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        tracing::debug!(camera, job, pid = child.id(), "ffmpeg started");
+        let lines = child.stderr.take().map(|e| BufReader::new(e).lines());
+        Ok(Self {
+            child,
+            lines,
+            secrets: secrets.iter().map(|s| s.to_string()).collect(),
+            camera: camera.to_string(),
+            job,
+        })
+    }
+
+    pub fn stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Logs what ffmpeg says until it exits. Safe to cancel.
+    pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        loop {
+            tokio::select! {
+                line = next_line(&mut self.lines) => match line {
+                    Some(line) => {
+                        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+                        // ffmpeg runs with `-loglevel warning`: whatever it says is a warning or
+                        // worse.
+                        tracing::warn!(
+                            camera = %self.camera,
+                            job = self.job,
+                            "ffmpeg: {}",
+                            redact::text(&line, &secrets)
+                        );
+                    }
+                    None => self.lines = None,
+                },
+                status = self.child.wait(), if self.lines.is_none() => return status,
+            }
+        }
+    }
+
+    pub async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+/// Which of ffmpeg's standard streams to pipe.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pipes {
+    pub stdin: bool,
+    pub stdout: bool,
+}
+
 /// Runs ffmpeg with `args` until it exits or `cancel` fires, logging what it writes with every
 /// one of `secrets` masked. The process dies with the future.
 pub async fn run(
@@ -196,42 +410,20 @@ pub async fn run(
     args: &[String],
     secrets: &[&str],
     camera: &str,
-    job: &str,
+    job: &'static str,
     cancel: &CancellationToken,
 ) -> std::io::Result<Option<ExitStatus>> {
-    let mut child = Command::new(&ffmpeg.path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    tracing::debug!(camera, job, pid = child.id(), "ffmpeg started");
-    let mut lines = child.stderr.take().map(|e| BufReader::new(e).lines());
-    let status = loop {
-        tokio::select! {
-            () = cancel.cancelled() => {
-                let _ = child.kill().await;
-                break None;
-            }
-            line = next_line(&mut lines) => match line {
-                Some(line) => {
-                    // ffmpeg runs with `-loglevel warning`: whatever it says is a warning or worse.
-                    tracing::warn!(camera, job, "ffmpeg: {}", redact::text(&line, secrets));
-                }
-                None => {
-                    lines = None;
-                }
-            },
-            status = child.wait(), if lines.is_none() => break Some(status?),
+    let mut process = Process::spawn(ffmpeg, args, Pipes::default(), secrets, camera, job)?;
+    tokio::select! {
+        () = cancel.cancelled() => {
+            process.kill().await;
+            Ok(None)
         }
-    };
-    Ok(status)
+        status = process.wait() => status.map(Some),
+    }
 }
 
-async fn next_line(
-    lines: &mut Option<tokio::io::Lines<BufReader<tokio::process::ChildStderr>>>,
-) -> Option<String> {
+async fn next_line(lines: &mut Option<tokio::io::Lines<BufReader<ChildStderr>>>) -> Option<String> {
     match lines {
         Some(l) => l.next_line().await.ok().flatten(),
         None => std::future::pending().await,
@@ -279,6 +471,62 @@ mod tests {
             args.last().map(String::as_str),
             some(eq("srtp://10.0.0.9:52000?rtcpport=52000&pkt_size=1378"))
         );
+    }
+
+    #[gtest]
+    fn builds_a_recording_from_the_prebuffer() {
+        let recording = Recording {
+            width: 1920,
+            height: 1080,
+            fps: 10,
+            bitrate_kbps: 2000,
+            profile: Profile::High,
+            level: Level::L4,
+            keyframe_interval: std::time::Duration::from_secs(4),
+            silent_audio: Some((16_000, 32)),
+        };
+        let args = recording_args(HwAccel::None, &recording);
+        expect_that!(after(&args, "-i"), some(eq("pipe:0")));
+        expect_that!(after(&args, "-vf"), some(eq("scale=1920:1080")));
+        expect_that!(
+            after(&args, "-g"),
+            some(eq("40")),
+            "a keyframe every 4s at 10fps"
+        );
+        expect_that!(
+            after(&args, "-force_key_frames"),
+            some(eq("expr:gte(t,n_forced*4)"))
+        );
+        expect_that!(after(&args, "-c:a"), some(eq("aac")));
+        expect_that!(
+            after(&args, "-movflags"),
+            some(eq("frag_keyframe+empty_moov+default_base_moof"))
+        );
+        expect_that!(args.last().map(String::as_str), some(eq("pipe:1")));
+        expect_that!(
+            args.iter().any(|a| a == "-nostdin"),
+            eq(false),
+            "stdin is the input"
+        );
+
+        let silent = recording_args(
+            HwAccel::Vaapi,
+            &Recording {
+                silent_audio: None,
+                ..recording
+            },
+        );
+        expect_that!(after(&silent, "-c:v"), some(eq("h264_vaapi")));
+        expect_that!(after(&silent, "-vf"), some(eq("scale_vaapi=w=1920:h=1080")));
+        expect_that!(after(&silent, "-c:a"), none());
+    }
+
+    #[gtest]
+    fn copies_the_camera_into_the_prebuffer() {
+        let args = prebuffer_args("rtsp://u:p@10.0.0.2/Streaming/Channels/101");
+        expect_that!(after(&args, "-rtsp_transport"), some(eq("tcp")));
+        expect_that!(after(&args, "-c:v"), some(eq("copy")));
+        expect_that!(after(&args, "-f"), some(eq("mp4")));
     }
 
     #[gtest]

@@ -53,6 +53,18 @@ impl Writer {
         self
     }
 
+    /// `values` as the entries of a list of `kind`, with separators between them: Apple reads
+    /// consecutive items of one type as a single value split into pieces.
+    pub fn list(mut self, kind: u8, values: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        for (i, value) in values.into_iter().enumerate() {
+            if i > 0 {
+                self = self.separator();
+            }
+            self = self.bytes(kind, &value);
+        }
+        self
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.0
     }

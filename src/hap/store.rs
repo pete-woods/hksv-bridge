@@ -208,7 +208,8 @@ fn random_setup_id() -> String {
 }
 
 /// Writes `bytes` to `path` via a temporary file, readable only by the owner.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+/// Writes `bytes` to `path` atomically, readable only by its owner.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let io = |source| Error::Io {
         path: path.to_path_buf(),
         source,
