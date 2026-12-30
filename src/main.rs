@@ -47,10 +47,10 @@ fn state_dir(args: &Args, config: &Config) -> anyhow::Result<PathBuf> {
         return Ok(dir.clone());
     }
     // systemd's StateDirectory= may list several, separated by colons.
-    if let Some(dir) = std::env::var_os("STATE_DIRECTORY") {
-        if let Some(first) = std::env::split_paths(&dir).next() {
-            return Ok(first);
-        }
+    if let Some(dir) = std::env::var_os("STATE_DIRECTORY")
+        && let Some(first) = std::env::split_paths(&dir).next()
+    {
+        return Ok(first);
     }
     if let Some(dir) = &config.state_dir {
         return Ok(dir.clone());

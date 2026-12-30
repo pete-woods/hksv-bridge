@@ -10,6 +10,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 
+use super::fake_camera::{self, FakeCamera};
+
 /// A config for one run. Build it, then [`Config::start`] the binary with it.
 pub struct Config {
     dir: tempfile::TempDir,
@@ -24,6 +26,17 @@ impl Config {
             dir: tempfile::tempdir().expect("temp dir"),
             yaml: yaml.to_string(),
         }
+    }
+
+    /// A config with one camera, `front`, at `camera`. `extra` is more YAML for the camera's
+    /// settings, indented to sit under it (six spaces).
+    pub fn for_camera(camera: &FakeCamera, password: &str, extra: &str) -> Self {
+        Self::new(&format!(
+            "homekit:\n  setup_code: 031-45-154\n  mdns: false\n  base_port: {port}\ncameras:\n  - front:\n      address: {address}\n      username: {user}\n      password: \"{password}\"\n{extra}",
+            port = free_port(),
+            address = camera.address(),
+            user = fake_camera::USERNAME,
+        ))
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -119,14 +132,6 @@ pub struct Logs {
 impl Logs {
     pub fn all(&self) -> String {
         self.lines.lock().expect("logs lock").join("\n")
-    }
-
-    pub fn contains(&self, needle: &str) -> bool {
-        self.lines
-            .lock()
-            .expect("logs lock")
-            .iter()
-            .any(|l| l.contains(needle))
     }
 
     pub async fn wait_for(&self, needle: &str, timeout: Duration) -> String {

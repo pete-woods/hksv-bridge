@@ -1,0 +1,381 @@
+//! A fake ONVIF camera: device, media and event services on loopback, modelled on what the
+//! Hikvision DS-2CD2342WD-I answers. It checks WS-Security password digests like a real camera,
+//! and the test fires motion events at it.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use sha1::{Digest, Sha1};
+use tokio::sync::Notify;
+
+pub const USERNAME: &str = "admin";
+pub const PASSWORD: &str = "fake-camera-pa55";
+
+pub struct FakeCamera {
+    addr: SocketAddr,
+    state: Arc<Shared>,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Shared {
+    inner: Mutex<Inner>,
+    queued: Notify,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Pull points by id, each with the notifications waiting for it.
+    pull_points: BTreeMap<u32, Vec<String>>,
+    next_id: u32,
+    /// Requests by action name.
+    calls: BTreeMap<String, u32>,
+    refused: u32,
+}
+
+impl FakeCamera {
+    pub async fn start() -> Self {
+        let state = Arc::new(Shared::default());
+        let app = Router::new()
+            .route("/onvif/device_service", post(device))
+            .route("/onvif/Media", post(media))
+            .route("/onvif/Events", post(events))
+            .route("/onvif/Events/pull/{id}", post(pull_point))
+            .route("/snapshot.jpg", get(snapshot))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake camera");
+        let addr = listener.local_addr().expect("fake camera address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            addr,
+            state,
+            _server: server,
+        }
+    }
+
+    /// The camera's address as the config gives it: `host:port`.
+    pub fn address(&self) -> String {
+        self.addr.to_string()
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    /// Fires a `CellMotionDetector/Motion` event at every subscriber.
+    pub fn motion(&self, active: bool) {
+        let msg = notification(
+            "tns1:RuleEngine/CellMotionDetector/Motion",
+            "Changed",
+            "IsMotion",
+            active,
+        );
+        let mut inner = self.state.inner.lock().expect("lock");
+        for queue in inner.pull_points.values_mut() {
+            queue.push(msg.clone());
+        }
+        drop(inner);
+        self.state.queued.notify_waiters();
+    }
+
+    /// How many pull-point subscriptions are open.
+    pub fn subscriptions(&self) -> usize {
+        self.state.inner.lock().expect("lock").pull_points.len()
+    }
+
+    /// How many requests were refused for a bad login.
+    pub fn refused(&self) -> u32 {
+        self.state.inner.lock().expect("lock").refused
+    }
+
+    /// How many times `action` was called with a good login.
+    pub fn calls(&self, action: &str) -> u32 {
+        self.state
+            .inner
+            .lock()
+            .expect("lock")
+            .calls
+            .get(action)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Waits until at least `n` pull-point subscriptions are open.
+    pub async fn wait_for_subscriptions(&self, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while self.subscriptions() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no {n} subscriptions within 20s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+async fn device(State(state): State<Arc<Shared>>, body: String) -> Response {
+    if body.contains("GetSystemDateAndTime") {
+        // Needs no login, as on real cameras.
+        let now = jiff::Timestamp::now().in_tz("UTC").expect("UTC");
+        return soap(&format!(
+            "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime><tt:DateTimeType>NTP</tt:DateTimeType><tt:UTCDateTime><tt:Time><tt:Hour>{}</tt:Hour><tt:Minute>{}</tt:Minute><tt:Second>{}</tt:Second></tt:Time><tt:Date><tt:Year>{}</tt:Year><tt:Month>{}</tt:Month><tt:Day>{}</tt:Day></tt:Date></tt:UTCDateTime></tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>",
+            now.hour(),
+            now.minute(),
+            now.second(),
+            now.year(),
+            now.month(),
+            now.day()
+        ));
+    }
+    if let Err(r) = authorize(&state, &body) {
+        return r;
+    }
+    if body.contains("GetServices") {
+        count(&state, "GetServices");
+        // Advertise the camera's own LAN address, as cameras do; the bridge must keep using the
+        // address it reached the device service on.
+        return soap(
+            "<tds:GetServicesResponse>\
+             <tds:Service><tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.1/onvif/device_service</tds:XAddr></tds:Service>\
+             <tds:Service><tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.1/onvif/Media</tds:XAddr></tds:Service>\
+             <tds:Service><tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.1/onvif/Events</tds:XAddr></tds:Service>\
+             </tds:GetServicesResponse>",
+        );
+    }
+    if body.contains("GetDeviceInformation") {
+        count(&state, "GetDeviceInformation");
+        return soap(
+            "<tds:GetDeviceInformationResponse><tds:Manufacturer>HIKVISION</tds:Manufacturer><tds:Model>DS-2CD2342WD-I</tds:Model><tds:FirmwareVersion>V5.5.82 build 190909</tds:FirmwareVersion><tds:SerialNumber>FAKE0001</tds:SerialNumber><tds:HardwareId>88</tds:HardwareId></tds:GetDeviceInformationResponse>",
+        );
+    }
+    fault("ter:ActionNotSupported", "unsupported device action")
+}
+
+async fn media(State(state): State<Arc<Shared>>, headers: HeaderMap, body: String) -> Response {
+    if let Err(r) = authorize(&state, &body) {
+        return r;
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if body.contains("GetProfiles") {
+        count(&state, "GetProfiles");
+        return soap(&format!(
+            "<trt:GetProfilesResponse>{}{}</trt:GetProfilesResponse>",
+            profile("Profile_1", "mainStream", 1280, 720, 10),
+            profile("Profile_2", "subStream", 320, 180, 15)
+        ));
+    }
+    if body.contains("GetStreamUri") {
+        count(&state, "GetStreamUri");
+        let stream = if body.contains("Profile_2") {
+            "sub"
+        } else {
+            "main"
+        };
+        return soap(&format!(
+            "<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>http://{host}/{stream}.ts</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT60S</tt:Timeout></trt:MediaUri></trt:GetStreamUriResponse>"
+        ));
+    }
+    if body.contains("GetSnapshotUri") {
+        count(&state, "GetSnapshotUri");
+        return soap(&format!(
+            "<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri>http://{host}/snapshot.jpg</tt:Uri></trt:MediaUri></trt:GetSnapshotUriResponse>"
+        ));
+    }
+    fault("ter:ActionNotSupported", "unsupported media action")
+}
+
+async fn events(State(state): State<Arc<Shared>>, headers: HeaderMap, body: String) -> Response {
+    if let Err(r) = authorize(&state, &body) {
+        return r;
+    }
+    if !body.contains("CreatePullPointSubscription") {
+        return fault("ter:ActionNotSupported", "unsupported events action");
+    }
+    count(&state, "CreatePullPointSubscription");
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let id = {
+        let mut inner = state.inner.lock().expect("lock");
+        inner.next_id += 1;
+        let id = inner.next_id;
+        // Like real cameras, a new subscription first gets the current state.
+        let initial = notification(
+            "tns1:RuleEngine/CellMotionDetector/Motion",
+            "Initialized",
+            "IsMotion",
+            false,
+        );
+        inner.pull_points.insert(id, vec![initial]);
+        id
+    };
+    soap(&format!(
+        "<tev:CreatePullPointSubscriptionResponse><tev:SubscriptionReference><wsa:Address>http://{host}/onvif/Events/pull/{id}</wsa:Address></tev:SubscriptionReference><wsnt:CurrentTime>2026-12-30T11:40:09Z</wsnt:CurrentTime><wsnt:TerminationTime>2026-12-30T11:42:09Z</wsnt:TerminationTime></tev:CreatePullPointSubscriptionResponse>"
+    ))
+}
+
+async fn pull_point(
+    State(state): State<Arc<Shared>>,
+    Path(id): Path<u32>,
+    body: String,
+) -> Response {
+    if let Err(r) = authorize(&state, &body) {
+        return r;
+    }
+    if !state
+        .inner
+        .lock()
+        .expect("lock")
+        .pull_points
+        .contains_key(&id)
+    {
+        return fault("wsrf-rw:ResourceUnknownFault", "no such subscription");
+    }
+    if body.contains("Unsubscribe") {
+        count(&state, "Unsubscribe");
+        state.inner.lock().expect("lock").pull_points.remove(&id);
+        return soap("<wsnt:UnsubscribeResponse/>");
+    }
+    if body.contains("Renew") {
+        count(&state, "Renew");
+        return soap(
+            "<wsnt:RenewResponse><wsnt:TerminationTime>2026-12-30T11:44:09Z</wsnt:TerminationTime></wsnt:RenewResponse>",
+        );
+    }
+    if !body.contains("PullMessages") {
+        return fault("ter:ActionNotSupported", "unsupported pull point action");
+    }
+    count(&state, "PullMessages");
+    // Long-poll, but for at most two seconds whatever the bridge asks, to keep tests quick.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let queued = state.queued.notified();
+        let messages = state
+            .inner
+            .lock()
+            .expect("lock")
+            .pull_points
+            .get_mut(&id)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        if !messages.is_empty() || tokio::time::Instant::now() >= deadline {
+            return soap(&format!(
+                "<tev:PullMessagesResponse><tev:CurrentTime>2026-12-30T11:40:10Z</tev:CurrentTime><tev:TerminationTime>2026-12-30T11:42:10Z</tev:TerminationTime>{}</tev:PullMessagesResponse>",
+                messages.concat()
+            ));
+        }
+        let _ = tokio::time::timeout_at(deadline, queued).await;
+    }
+}
+
+async fn snapshot() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/jpeg")],
+        Bytes::from_static(b"\xff\xd8\xff\xe0fake\xff\xd9"),
+    )
+        .into_response()
+}
+
+/// Checks the WS-Security `UsernameToken`: the right user, and a password digest of
+/// nonce + created + password.
+fn authorize(state: &Shared, body: &str) -> Result<(), Response> {
+    let ok = (|| {
+        let user = between(body, "<Username>", "</Username>")?;
+        let digest = between(body, "#PasswordDigest\">", "</Password>")?;
+        let nonce = B64
+            .decode(between(body, "#Base64Binary\">", "</Nonce>")?)
+            .ok()?;
+        let created_end = body.find("</Created>")?;
+        let created = &body[body[..created_end].rfind('>')? + 1..created_end];
+        let mut sha = Sha1::new();
+        sha.update(&nonce);
+        sha.update(created.as_bytes());
+        sha.update(PASSWORD.as_bytes());
+        Some(user == USERNAME && B64.encode(sha.finalize()) == digest)
+    })()
+    .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        state.inner.lock().expect("lock").refused += 1;
+        Err(fault(
+            "ter:NotAuthorized",
+            "The action requested requires authorization and the sender is not authorized",
+        ))
+    }
+}
+
+fn count(state: &Shared, action: &str) {
+    *state
+        .inner
+        .lock()
+        .expect("lock")
+        .calls
+        .entry(action.to_string())
+        .or_default() += 1;
+}
+
+fn profile(token: &str, name: &str, width: u32, height: u32, fps: u32) -> String {
+    format!(
+        "<trt:Profiles token=\"{token}\" fixed=\"true\"><tt:Name>{name}</tt:Name><tt:VideoEncoderConfiguration token=\"VE_{token}\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:Quality>3</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration></trt:Profiles>"
+    )
+}
+
+fn notification(topic: &str, operation: &str, item: &str, value: bool) -> String {
+    format!(
+        "<wsnt:NotificationMessage><wsnt:Topic Dialect=\"http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet\">{topic}</wsnt:Topic><wsnt:Message><tt:Message UtcTime=\"2026-12-30T11:40:10Z\" PropertyOperation=\"{operation}\"><tt:Source><tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"VideoSourceToken\"/><tt:SimpleItem Name=\"Rule\" Value=\"MyMotionDetectorRule\"/></tt:Source><tt:Data><tt:SimpleItem Name=\"{item}\" Value=\"{value}\"/></tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>"
+    )
+}
+
+fn soap(body: &str) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/soap+xml; charset=utf-8")],
+        envelope(body),
+    )
+        .into_response()
+}
+
+fn fault(code: &str, reason: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_TYPE, "application/soap+xml; charset=utf-8")],
+        envelope(&format!(
+            "<env:Fault><env:Code><env:Value>env:Sender</env:Value><env:Subcode><env:Value>{code}</env:Value></env:Subcode></env:Code><env:Reason><env:Text xml:lang=\"en\">{reason}</env:Text></env:Reason></env:Fault>"
+        )),
+    )
+        .into_response()
+}
+
+fn envelope(body: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<env:Envelope xmlns:env=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tt=\"http://www.onvif.org/ver10/schema\" xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" xmlns:ter=\"http://www.onvif.org/ver10/error\" xmlns:tns1=\"http://www.onvif.org/ver10/topics\" xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsrf-rw=\"http://docs.oasis-open.org/wsrf/rw-2\"><env:Body>{body}</env:Body></env:Envelope>"
+    )
+}
+
+fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let i = s.find(start)? + start.len();
+    let j = s[i..].find(end)? + i;
+    Some(&s[i..j])
+}
