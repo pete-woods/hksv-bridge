@@ -165,6 +165,37 @@ pub fn prebuffer_args(input: &str) -> Vec<String> {
     a
 }
 
+/// The ffmpeg arguments for a snapshot: the first picture of `input` as a JPEG on stdout. From
+/// the prebuffer, stdin gives the init segment and a keyframe, and `skip` is ignored.
+pub fn snapshot_args(input: &Input) -> Vec<String> {
+    let mut a = quiet(matches!(input, Input::Camera(_)));
+    match input {
+        Input::Camera(url) => {
+            a.extend(input_flags(url));
+            a.extend(["-i".to_string(), url.clone()]);
+        }
+        Input::Prebuffer { .. } => a.extend(["-f", "mp4", "-i", "pipe:0"].map(String::from)),
+    }
+    a.extend(
+        [
+            "-map",
+            "0:v:0",
+            "-an",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ]
+        .map(String::from),
+    );
+    a
+}
+
 /// The ffmpeg arguments for a recording: fragmented MP4 from the prebuffer on stdin, encoded as
 /// HomeKit asked, as fragmented MP4 on stdout.
 pub fn recording_args(hwaccel: HwAccel, r: &Recording) -> Vec<String> {

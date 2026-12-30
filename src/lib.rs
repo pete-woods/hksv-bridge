@@ -110,12 +110,18 @@ pub async fn run(
                 shutdown.clone(),
             ));
         }
-        prebuffers.extend(prebuffer);
+        prebuffers.extend(prebuffer.clone());
         let mut store = hap::store::Store::open(&state_dir, &cfg.id)
             .with_context(|| format!("loading pairing state for camera {}", cfg.id))?;
         store.track_database(db.shape_hash())?;
         let identity = Arc::new(hap::pairing::Identity::new(store, code.clone()));
-        let snapshots = camera::snapshot::Snapshots::new(cfg, http.clone(), camera.sources.clone());
+        let snapshots = camera::snapshot::Snapshots::new(
+            cfg,
+            http.clone(),
+            config.ffmpeg.clone(),
+            camera.sources.clone(),
+            prebuffer.clone(),
+        );
         let resource: hap::server::ResourceFn = Arc::new(move |request| {
             let snapshots = snapshots.clone();
             let allowed = camera::snapshot::allowed(&settings_rx.borrow(), &request);

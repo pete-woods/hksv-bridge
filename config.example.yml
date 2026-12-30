@@ -44,3 +44,4 @@ cameras:
       #   main: rtsp://10.1.1.4:554/Streaming/Channels/101
       #   sub: rtsp://10.1.1.4:554/Streaming/Channels/102
       #   snapshot: http://10.1.1.4/onvif-http/snapshot?Profile_1
+      #   (Without a snapshot URL, snapshots are taken from the video.)
