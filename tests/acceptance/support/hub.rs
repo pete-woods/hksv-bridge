@@ -12,6 +12,7 @@ pub const ACTIVE: &str = "B0";
 pub const SELECTED: &str = "209";
 pub const OPERATING_MODE: &str = "21A";
 pub const CAMERA_ACTIVE: &str = "21B";
+pub const RECORDING_AUDIO_ACTIVE: &str = "226";
 
 /// Turns recording on, as a hub does: chooses a configuration, then sets Active.
 pub async fn turn_on(
@@ -31,6 +32,21 @@ pub async fn turn_on(
     if resp.status != 204 {
         anyhow::bail!("turning recording on: HTTP {}", resp.status);
     }
+    Ok(())
+}
+
+/// Turns recording audio on or off, as the Home app's setting does.
+pub async fn recording_audio(session: &mut Session, doc: &Value, on: bool) -> anyhow::Result<()> {
+    let audio =
+        iid(doc, RECORDING_MANAGEMENT, RECORDING_AUDIO_ACTIVE).ok_or(anyhow::anyhow!("no 226"))?;
+    let resp = session
+        .put(json!([{"aid": 1, "iid": audio, "value": u8::from(on)}]))
+        .await?;
+    anyhow::ensure!(
+        resp.status == 204,
+        "RecordingAudioActive write: HTTP {}",
+        resp.status
+    );
     Ok(())
 }
 

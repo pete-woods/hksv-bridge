@@ -30,6 +30,8 @@ pub struct Feed {
     pub live: broadcast::Receiver<Fragment>,
     /// How long ago the first fragment of the backlog arrived.
     pub age: Duration,
+    /// Whether the video has the camera's audio beside it.
+    pub audio: bool,
 }
 
 struct Frame {
@@ -41,6 +43,7 @@ struct Frame {
 
 struct State {
     init: Option<Fragment>,
+    tracks: mp4::Tracks,
     frames: VecDeque<Frame>,
     /// New fragments, for feeds in progress. Replaced when the prebuffer restarts, which ends
     /// them: what follows needs a new init.
@@ -52,6 +55,7 @@ impl State {
     fn new() -> Self {
         Self {
             init: None,
+            tracks: mp4::Tracks::default(),
             frames: VecDeque::new(),
             // Enough frames for a feed to fall a few seconds behind before it ends.
             live: broadcast::channel(256).0,
@@ -67,6 +71,7 @@ impl State {
             age: first.at.elapsed(),
             backlog: self.frames.range(from..).map(|f| f.data.clone()).collect(),
             live: self.live.subscribe(),
+            audio: self.tracks.audio.is_some(),
         })
     }
 }
@@ -164,7 +169,7 @@ impl Prebuffer {
 
     /// Copies the camera's main stream into the prebuffer until it ends.
     async fn run(&self, sources: &Sources) -> Result<(), Error> {
-        let args = ffmpeg::prebuffer_args(&sources.main.url);
+        let args = ffmpeg::prebuffer_args(&sources.main.url, self.camera.audio);
         let secrets = [self.camera.password.expose()];
         let pipes = Pipes {
             stdin: false,
@@ -209,10 +214,12 @@ impl Prebuffer {
         match segment {
             Segment::Init(init) => {
                 *state = State::new();
+                state.tracks = mp4::tracks(&init);
                 state.init = Some(Arc::new(init));
             }
             Segment::Fragment(data) => {
-                let keyframe = mp4::is_keyframe(&data);
+                // ffmpeg numbers the tracks from 1 in the order mapped, video first.
+                let keyframe = mp4::is_keyframe(&data, state.tracks.video.unwrap_or(1));
                 // Video starts at a keyframe.
                 if state.init.is_none() || (state.frames.is_empty() && !keyframe) {
                     return;

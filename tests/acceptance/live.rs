@@ -27,6 +27,9 @@ const SESSION: [u8; 16] = *b"live-session-001";
 const KEY: [u8; 16] = *b"0123456789abcdef";
 const SALT: [u8; 14] = *b"salt-for-srtp!";
 const PAYLOAD_TYPE: u8 = 99;
+const AUDIO_KEY: [u8; 16] = *b"audio-key-012345";
+const AUDIO_SALT: [u8; 14] = *b"audio-salt-678";
+const AUDIO_PAYLOAD_TYPE: u8 = 110;
 
 const NAL_IDR: u8 = 5;
 const NAL_SPS: u8 = 7;
@@ -175,6 +178,104 @@ async fn streams_live_video_over_srtp() -> Result<()> {
 
 #[gtest]
 #[tokio::test]
+async fn streams_the_cameras_audio_over_srtp() -> Result<()> {
+    let camera = FakeCamera::start_with_audio().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let audio_rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints_with_audio(&mut session, &doc, &rtp, &audio_rtp)
+        .await
+        .or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+    let audio_ssrc = controller::get(&endpoints, 7).map(|b| le32(&b)).or_fail()?;
+    expect_that!(audio_ssrc, not(eq(ssrc)));
+    let audio_srtp = controller::parse(&controller::get(&endpoints, 5).or_fail()?).or_fail()?;
+    expect_that!(
+        controller::get(&audio_srtp, 2),
+        some(eq(&AUDIO_KEY.to_vec())),
+        "the accessory echoes the controller's audio key"
+    );
+
+    select_with_audio(&mut session, &doc, 1, Some((640, 360)), 0, true)
+        .await
+        .or_fail()?;
+    let sizes = receive_audio(&audio_rtp, audio_ssrc, 25, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(
+        sizes.iter().sum::<usize>() / sizes.len().max(1),
+        gt(20),
+        "Opus packets of a tone, not of silence: {sizes:?}"
+    );
+    let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(seen.nal_types, superset_of([NAL_SPS, NAL_PPS, NAL_IDR]));
+    expect_that!(
+        bridge.wait_for_log("live stream started").await,
+        contains_substring("audio=true")
+    );
+
+    select(&mut session, &doc, 0, None, 0).await.or_fail()?;
+    expect_true!(
+        quiet(&audio_rtp, Duration::from_secs(2), Duration::from_secs(10)).await,
+        "no audio arrives after the stream ends"
+    );
+    let logs = bridge.logs().all();
+    expect_that!(
+        logs,
+        not(contains_substring(
+            B64.encode([AUDIO_KEY.as_slice(), &AUDIO_SALT].concat())
+        ))
+    );
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn streams_audio_from_the_prebuffer() -> Result<()> {
+    let camera = FakeCamera::start_with_audio().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    hub::turn_on(&mut session, &doc, 1280, 720)
+        .await
+        .or_fail()?;
+    bridge.wait_for_log("prebuffer full").await;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let audio_rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints_with_audio(&mut session, &doc, &rtp, &audio_rtp)
+        .await
+        .or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+    let audio_ssrc = controller::get(&endpoints, 7).map(|b| le32(&b)).or_fail()?;
+
+    select_with_audio(&mut session, &doc, 1, Some((640, 360)), 0, true)
+        .await
+        .or_fail()?;
+    let sizes = receive_audio(&audio_rtp, audio_ssrc, 25, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(
+        sizes.iter().sum::<usize>() / sizes.len().max(1),
+        gt(20),
+        "Opus packets of a tone, not of silence: {sizes:?}"
+    );
+    let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(seen.nal_types, superset_of([NAL_SPS, NAL_PPS, NAL_IDR]));
+    expect_that!(
+        bridge.wait_for_log("live stream started").await,
+        contains_substring("source=\"prebuffer\"")
+    );
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
 async fn streams_from_a_camera_without_onvif() -> Result<()> {
     let camera = FakeCamera::start().await;
     let extra = format!(
@@ -279,7 +380,8 @@ async fn starts_live_view_from_the_prebuffer() -> Result<()> {
     let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
     let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
 
-    select(&mut session, &doc, 1, Some((320, 180)), 2)
+    // As Home does, it asks for audio, which this camera has none of.
+    select_with_audio(&mut session, &doc, 1, Some((320, 180)), 2, true)
         .await
         .or_fail()?;
     let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
@@ -292,10 +394,9 @@ async fn starts_live_view_from_the_prebuffer() -> Result<()> {
         some(eq(&40)),
         "SPS level_idc is 4.0, as asked"
     );
-    expect_that!(
-        bridge.wait_for_log("live stream started").await,
-        contains_substring("source=\"prebuffer\"")
-    );
+    let started = bridge.wait_for_log("live stream started").await;
+    expect_that!(started, contains_substring("source=\"prebuffer\""));
+    expect_that!(started, contains_substring("audio=false"));
     expect_that!(
         camera.calls("main.ts"),
         eq(1),
@@ -407,12 +508,36 @@ async fn setup_endpoints(
     doc: &Value,
     rtp: &UdpSocket,
 ) -> anyhow::Result<Vec<(u8, Vec<u8>)>> {
-    let setup =
-        iid(doc, STREAM_MANAGEMENT, SETUP_ENDPOINTS).ok_or(anyhow::anyhow!("no SetupEndpoints"))?;
     let port = rtp.local_addr()?.port().to_le_bytes();
     let srtp = tlv(&[(1, &[0]), (2, &KEY), (3, &SALT)]);
-    let address = tlv(&[(1, &[0]), (2, b"127.0.0.1"), (3, &port), (4, &port)]);
-    let body = tlv(&[(1, &SESSION), (3, &address), (4, &srtp), (5, &srtp)]);
+    write_setup(session, doc, port, port, &srtp).await
+}
+
+/// SetupEndpoints with the audio at its own socket, under its own key, as Home asks.
+async fn setup_endpoints_with_audio(
+    session: &mut Session,
+    doc: &Value,
+    rtp: &UdpSocket,
+    audio_rtp: &UdpSocket,
+) -> anyhow::Result<Vec<(u8, Vec<u8>)>> {
+    let port = rtp.local_addr()?.port().to_le_bytes();
+    let audio_port = audio_rtp.local_addr()?.port().to_le_bytes();
+    let audio_srtp = tlv(&[(1, &[0]), (2, &AUDIO_KEY), (3, &AUDIO_SALT)]);
+    write_setup(session, doc, port, audio_port, &audio_srtp).await
+}
+
+async fn write_setup(
+    session: &mut Session,
+    doc: &Value,
+    port: [u8; 2],
+    audio_port: [u8; 2],
+    audio_srtp: &[u8],
+) -> anyhow::Result<Vec<(u8, Vec<u8>)>> {
+    let setup =
+        iid(doc, STREAM_MANAGEMENT, SETUP_ENDPOINTS).ok_or(anyhow::anyhow!("no SetupEndpoints"))?;
+    let srtp = tlv(&[(1, &[0]), (2, &KEY), (3, &SALT)]);
+    let address = tlv(&[(1, &[0]), (2, b"127.0.0.1"), (3, &port), (4, &audio_port)]);
+    let body = tlv(&[(1, &SESSION), (3, &address), (4, &srtp), (5, audio_srtp)]);
     let resp = session
         .put(json!([{"aid": 1, "iid": setup, "value": B64.encode(body)}]))
         .await?;
@@ -436,6 +561,18 @@ async fn select(
     size: Option<(u16, u16)>,
     level: u8,
 ) -> anyhow::Result<()> {
+    select_with_audio(session, doc, command, size, level, false).await
+}
+
+/// `select`, with `audio`: Opus, mono, 16 kHz, 20ms packets, as Home asks for it.
+async fn select_with_audio(
+    session: &mut Session,
+    doc: &Value,
+    command: u8,
+    size: Option<(u16, u16)>,
+    level: u8,
+    audio: bool,
+) -> anyhow::Result<()> {
     let selected = iid(doc, STREAM_MANAGEMENT, SELECTED)
         .ok_or(anyhow::anyhow!("no SelectedRTPStreamConfiguration"))?;
     let control = tlv(&[(1, &SESSION), (2, &[command])]);
@@ -451,6 +588,17 @@ async fn select(
             (5, &1378u16.to_le_bytes()),
         ]);
         items.push((2, tlv(&[(1, &[0]), (2, &codec), (3, &attrs), (4, &rtp)])));
+        if audio {
+            let params = tlv(&[(1, &[1]), (2, &[0]), (3, &[1]), (4, &[20])]);
+            let rtp = tlv(&[
+                (1, &[AUDIO_PAYLOAD_TYPE]),
+                (2, &2u32.to_le_bytes()),
+                (3, &24u16.to_le_bytes()),
+                (4, &5.0f32.to_le_bytes()),
+                (6, &[13]),
+            ]);
+            items.push((3, tlv(&[(1, &[3]), (2, &params), (3, &rtp), (4, &[0])])));
+        }
     }
     let refs: Vec<(u8, &[u8])> = items.iter().map(|(k, v)| (*k, v.as_slice())).collect();
     let resp = session
@@ -507,6 +655,40 @@ async fn receive_video(rtp: &UdpSocket, ssrc: u32, within: Duration) -> anyhow::
         }
     }
     Ok(seen)
+}
+
+/// Receives `n` audio packets, checking each, and gives their payloads' sizes.
+async fn receive_audio(
+    rtp: &UdpSocket,
+    ssrc: u32,
+    n: usize,
+    within: Duration,
+) -> anyhow::Result<Vec<usize>> {
+    let mut receiver = srtp::Receiver::new(&AUDIO_KEY, &AUDIO_SALT);
+    let mut sizes = Vec::new();
+    let mut buf = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + within;
+    while sizes.len() < n {
+        let got = tokio::time::timeout_at(deadline, rtp.recv(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("{} audio packets within {within:?}", sizes.len()))??;
+        if srtp::is_rtcp(&buf[..got]) {
+            continue;
+        }
+        let packet = receiver.open(&buf[..got])?;
+        anyhow::ensure!(
+            packet.payload_type == AUDIO_PAYLOAD_TYPE,
+            "audio payload type {}",
+            packet.payload_type
+        );
+        anyhow::ensure!(
+            packet.ssrc == ssrc,
+            "audio SSRC {} where the setup said {ssrc}",
+            packet.ssrc
+        );
+        sizes.push(packet.payload.len());
+    }
+    Ok(sizes)
 }
 
 /// Whether `rtp` goes `silence` without a packet, within `within`.

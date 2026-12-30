@@ -72,6 +72,22 @@ pub struct Live {
     /// The SRTP master key and salt, 16 and 14 bytes, concatenated.
     pub srtp_key: Vec<u8>,
     pub target: SocketAddr,
+    /// The camera's audio, sent beside the video, if the input has it and HomeKit asked.
+    pub audio: Option<LiveAudio>,
+}
+
+/// A live stream's audio: Opus over SRTP, its own stream beside the video's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveAudio {
+    pub payload_type: u8,
+    pub ssrc: u32,
+    /// The SRTP master key and salt for the audio, 16 and 14 bytes, concatenated.
+    pub srtp_key: Vec<u8>,
+    pub target: SocketAddr,
+    pub sample_rate: u32,
+    pub bitrate_kbps: u16,
+    /// How much audio each packet carries.
+    pub packet_ms: u8,
 }
 
 /// Where a live stream's video comes from.
@@ -95,9 +111,16 @@ pub struct Recording {
     pub level: Level,
     /// How often a keyframe starts a new fragment.
     pub keyframe_interval: std::time::Duration,
-    /// Silent AAC-LC at this sample rate and bitrate, for a recording that wants audio from a
-    /// camera that has none.
-    pub silent_audio: Option<(u32, u32)>,
+    /// AAC-LC, if HomeKit asked for audio.
+    pub audio: Option<RecordingAudio>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordingAudio {
+    pub sample_rate: u32,
+    pub bitrate_kbps: u32,
+    /// Whether the input has the camera's audio; without it, the recording gets silence.
+    pub from_camera: bool,
 }
 
 /// The ffmpeg arguments for `live`.
@@ -120,6 +143,7 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
             a.extend(["-ss".to_string(), format!("{:.3}", skip.as_secs_f64())]);
         }
     }
+    let skip_again = skip_option(&live.input);
     a.extend(["-map", "0:v:0", "-an", "-sn", "-dn"].map(String::from));
     a.extend(encode(
         hwaccel,
@@ -150,18 +174,73 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
             live.mtu
         ),
     ]);
+    if let Some(audio) = &live.audio {
+        a.extend(skip_again);
+        a.extend(["-map", "0:a:0", "-vn", "-sn", "-dn"].map(String::from));
+        a.extend([
+            "-c:a".into(),
+            "libopus".into(),
+            "-application".into(),
+            "lowdelay".into(),
+            "-frame_duration".into(),
+            audio.packet_ms.to_string(),
+            "-ar".into(),
+            audio.sample_rate.to_string(),
+            "-ac".into(),
+            "1".into(),
+            "-b:a".into(),
+            format!("{}k", audio.bitrate_kbps.max(8)),
+            "-payload_type".into(),
+            audio.payload_type.to_string(),
+            "-ssrc".into(),
+            (audio.ssrc as i32).to_string(),
+            "-f".into(),
+            "rtp".into(),
+            "-srtp_out_suite".into(),
+            "AES_CM_128_HMAC_SHA1_80".into(),
+            "-srtp_out_params".into(),
+            base64::engine::general_purpose::STANDARD.encode(&audio.srtp_key),
+            format!(
+                "srtp://{}?rtcpport={}&pkt_size={}",
+                audio.target,
+                audio.target.port(),
+                live.mtu
+            ),
+        ]);
+    }
     a
+}
+
+/// `-ss` for an output of a stream from the prebuffer, which starts that far before now.
+fn skip_option(input: &Input) -> Vec<String> {
+    match input {
+        Input::Prebuffer { skip } => vec!["-ss".to_string(), format!("{:.3}", skip.as_secs_f64())],
+        Input::Camera(_) => Vec::new(),
+    }
 }
 
 /// The ffmpeg arguments for the prebuffer: the camera's video, untouched, as fragmented MP4 on
 /// stdout, a fragment for each frame.
-pub fn prebuffer_args(input: &str) -> Vec<String> {
+///
+/// With `audio`, the camera's audio, if it has any, goes beside the video as AAC: cameras often
+/// send G.711, which MP4 cannot hold.
+pub fn prebuffer_args(input: &str, audio: bool) -> Vec<String> {
     let mut a = quiet(true);
     a.extend(input_flags(input));
     // Cameras' RTSP leaves some timestamps out, which the MP4 muxer warns about.
     a.extend(["-fflags", "+genpts", "-i", input].map(String::from));
-    a.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy"].map(String::from));
-    a.extend(fragmented_mp4("+frag_every_frame"));
+    a.extend(["-map", "0:v:0", "-sn", "-dn", "-c:v", "copy"].map(String::from));
+    if audio {
+        // `?`: a camera without audio has none to map.
+        a.extend(["-map", "0:a:0?", "-c:a", "aac", "-ac", "1", "-b:a", "32k"].map(String::from));
+    } else {
+        a.push("-an".into());
+    }
+    // Fragments of 50ms: a live view starts from the newest keyframe with little wait. A
+    // fragment for every frame, which would be quicker still, breaks the video's timestamps
+    // once audio is interleaved with it.
+    a.extend(["-frag_duration", "50000"].map(String::from));
+    a.extend(fragmented_mp4());
     a
 }
 
@@ -203,17 +282,20 @@ pub fn recording_args(hwaccel: HwAccel, r: &Recording) -> Vec<String> {
     let mut a = quiet(false);
     a.extend(decode_flags(hwaccel));
     a.extend(["-f", "mp4", "-i", "pipe:0"].map(String::from));
-    if let Some((rate, _)) = r.silent_audio {
+    let silent = r.audio.filter(|audio| !audio.from_camera);
+    if let Some(audio) = silent {
         a.extend([
             "-f".into(),
             "lavfi".into(),
             "-i".into(),
-            format!("anullsrc=r={rate}:cl=mono"),
+            format!("anullsrc=r={}:cl=mono", audio.sample_rate),
         ]);
     }
     a.extend(["-map", "0:v:0"].map(String::from));
-    if r.silent_audio.is_some() {
-        a.extend(["-map", "1:a:0"].map(String::from));
+    match r.audio {
+        Some(audio) if audio.from_camera => a.extend(["-map", "0:a:0"].map(String::from)),
+        Some(_) => a.extend(["-map", "1:a:0"].map(String::from)),
+        None => {}
     }
     a.extend(encode(hwaccel, r.width, r.height, Fit::Exact, r.profile));
     let fps = r.fps.max(1);
@@ -224,23 +306,25 @@ pub fn recording_args(hwaccel: HwAccel, r: &Recording) -> Vec<String> {
         "-force_key_frames".into(),
         format!("expr:gte(t,n_forced*{keyframe_secs})"),
     ]);
-    if let Some((rate, kbps)) = r.silent_audio {
+    if let Some(audio) = r.audio {
         a.extend([
             "-c:a".into(),
             "aac".into(),
             "-profile:a".into(),
             "aac_low".into(),
             "-ar".into(),
-            rate.to_string(),
+            audio.sample_rate.to_string(),
             "-ac".into(),
             "1".into(),
             "-b:a".into(),
-            format!("{kbps}k"),
-            // The silence never ends: stop with the video.
-            "-shortest".into(),
+            format!("{}k", audio.bitrate_kbps),
         ]);
+        if !audio.from_camera {
+            // The silence never ends: stop with the video.
+            a.push("-shortest".into());
+        }
     }
-    a.extend(fragmented_mp4(""));
+    a.extend(fragmented_mp4());
     a
 }
 
@@ -359,12 +443,12 @@ fn rate(level: Level, fps: u8, gop: u32, kbps: u32) -> Vec<String> {
 }
 
 /// Fragmented MP4 on stdout, a fragment from each keyframe, with `more` movflags.
-fn fragmented_mp4(more: &str) -> Vec<String> {
+fn fragmented_mp4() -> Vec<String> {
     vec![
         "-f".into(),
         "mp4".into(),
         "-movflags".into(),
-        format!("frag_keyframe+empty_moov+default_base_moof{more}"),
+        "frag_keyframe+empty_moov+default_base_moof".into(),
         // Each fragment leaves as soon as it is complete.
         "-flush_packets".into(),
         "1".into(),
@@ -481,6 +565,7 @@ mod tests {
             mtu: 1378,
             srtp_key: vec![0; 30],
             target: "10.0.0.9:52000".parse().unwrap_or_else(|_| unreachable!()),
+            audio: None,
         }
     }
 
@@ -501,6 +586,45 @@ mod tests {
         expect_that!(
             args.last().map(String::as_str),
             some(eq("srtp://10.0.0.9:52000?rtcpport=52000&pkt_size=1378"))
+        );
+    }
+
+    #[gtest]
+    fn sends_the_audio_beside_the_video() {
+        let live = Live {
+            input: Input::Prebuffer {
+                skip: std::time::Duration::from_millis(600),
+            },
+            audio: Some(LiveAudio {
+                payload_type: 110,
+                ssrc: 7,
+                srtp_key: vec![1; 30],
+                target: "10.0.0.9:52002".parse().unwrap_or_else(|_| unreachable!()),
+                sample_rate: 16_000,
+                bitrate_kbps: 24,
+                packet_ms: 20,
+            }),
+            ..live()
+        };
+        let args = live_args(HwAccel::None, &live);
+        let audio = args
+            .iter()
+            .position(|a| a == "0:a:0")
+            .map_or(&args[..0], |i| &args[i - 1..]);
+        expect_that!(after(audio, "-map"), some(eq("0:a:0")));
+        expect_that!(after(audio, "-c:a"), some(eq("libopus")));
+        expect_that!(after(audio, "-ar"), some(eq("16000")));
+        expect_that!(after(audio, "-frame_duration"), some(eq("20")));
+        expect_that!(after(audio, "-payload_type"), some(eq("110")));
+        expect_that!(after(audio, "-ssrc"), some(eq("7")));
+        expect_that!(
+            args.iter().filter(|a| *a == "-ss").count(),
+            eq(2),
+            "both outputs skip to now"
+        );
+        expect_that!(
+            args.last().map(String::as_str),
+            some(eq("srtp://10.0.0.9:52002?rtcpport=52002&pkt_size=1378"))
         );
     }
 
@@ -533,7 +657,11 @@ mod tests {
             profile: Profile::High,
             level: Level::L4,
             keyframe_interval: std::time::Duration::from_secs(4),
-            silent_audio: Some((16_000, 32)),
+            audio: Some(RecordingAudio {
+                sample_rate: 16_000,
+                bitrate_kbps: 32,
+                from_camera: false,
+            }),
         };
         let args = recording_args(HwAccel::None, &recording);
         expect_that!(after(&args, "-i"), some(eq("pipe:0")));
@@ -548,6 +676,7 @@ mod tests {
             some(eq("expr:gte(t,n_forced*4)"))
         );
         expect_that!(after(&args, "-c:a"), some(eq("aac")));
+        expect_that!(after(&args, "lavfi"), some(eq("-i")));
         expect_that!(
             after(&args, "-movflags"),
             some(eq("frag_keyframe+empty_moov+default_base_moof"))
@@ -559,10 +688,26 @@ mod tests {
             "stdin is the input"
         );
 
+        let from_camera = recording_args(
+            HwAccel::None,
+            &Recording {
+                audio: Some(RecordingAudio {
+                    from_camera: true,
+                    sample_rate: 24_000,
+                    bitrate_kbps: 32,
+                }),
+                ..recording
+            },
+        );
+        expect_that!(from_camera, not(contains(eq("lavfi"))));
+        expect_that!(from_camera, contains(eq("0:a:0")));
+        expect_that!(from_camera, not(contains(eq("-shortest"))));
+        expect_that!(after(&from_camera, "-ar"), some(eq("24000")));
+
         let silent = recording_args(
             HwAccel::Vaapi,
             &Recording {
-                silent_audio: None,
+                audio: None,
                 ..recording
             },
         );
@@ -573,16 +718,17 @@ mod tests {
 
     #[gtest]
     fn copies_the_camera_into_the_prebuffer() {
-        let args = prebuffer_args("rtsp://u:p@10.0.0.2/Streaming/Channels/101");
+        let args = prebuffer_args("rtsp://u:p@10.0.0.2/Streaming/Channels/101", true);
         expect_that!(after(&args, "-rtsp_transport"), some(eq("tcp")));
         expect_that!(after(&args, "-c:v"), some(eq("copy")));
         expect_that!(after(&args, "-fflags"), some(eq("+genpts")));
-        expect_that!(
-            after(&args, "-movflags"),
-            some(eq(
-                "frag_keyframe+empty_moov+default_base_moof+frag_every_frame"
-            ))
-        );
+        expect_that!(after(&args, "-frag_duration"), some(eq("50000")));
+        expect_that!(args, contains(eq("0:a:0?")));
+        expect_that!(after(&args, "-c:a"), some(eq("aac")));
+
+        let silent = prebuffer_args("rtsp://u:p@10.0.0.2/Streaming/Channels/101", false);
+        expect_that!(silent, contains(eq("-an")));
+        expect_that!(silent, not(contains(eq("0:a:0?"))));
     }
 
     #[gtest]

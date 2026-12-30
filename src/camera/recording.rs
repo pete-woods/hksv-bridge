@@ -190,8 +190,8 @@ pub fn supported_video() -> Value {
     b64(Writer::new().tlv(1, codec).finish())
 }
 
-/// Supported Audio Recording Configuration: AAC-LC, mono, variable bitrate. The camera has no
-/// microphone; a recording with audio on gets silence.
+/// Supported Audio Recording Configuration: AAC-LC, mono, variable bitrate. A recording with
+/// audio on gets the camera's, or silence from a camera without any.
 pub fn supported_audio() -> Value {
     let params = Writer::new()
         .u8(1, 1)
@@ -462,8 +462,11 @@ impl Recorder {
             profile: selected.profile,
             level: selected.level,
             keyframe_interval: selected.keyframe_interval,
-            silent_audio: audio
-                .then_some((selected.sample_rate, selected.audio_kbps.clamp(16, 64))),
+            audio: audio.then_some(ffmpeg::RecordingAudio {
+                sample_rate: selected.sample_rate,
+                bitrate_kbps: selected.audio_kbps.clamp(16, 64),
+                from_camera: feed.audio,
+            }),
         };
         let args = ffmpeg::recording_args(self.ffmpeg.hwaccel, &job);
         let pipes = Pipes {

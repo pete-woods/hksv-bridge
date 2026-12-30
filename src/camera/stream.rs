@@ -22,7 +22,7 @@ use super::recording::Settings;
 use crate::config;
 use crate::hap::accessory::{Context, Status};
 use crate::hap::tlv8::{Items, Writer};
-use crate::media::ffmpeg::{self, Input, Level, Live, Pipes, Process, Profile};
+use crate::media::ffmpeg::{self, Input, Level, Live, LiveAudio, Pipes, Process, Profile};
 
 /// How many controllers can watch at once.
 pub const MAX_STREAMS: usize = 2;
@@ -75,11 +75,31 @@ struct Session {
     controller: SocketAddr,
     srtp_key: Vec<u8>,
     ssrc: u32,
+    /// Where the audio goes, if the controller set it up.
+    audio: Option<AudioEndpoint>,
     /// The last parameters started, for resume.
     video: Option<Video>,
+    selected_audio: Option<Audio>,
     running: Option<CancellationToken>,
     /// Counts starts, so a stream that ends after a restart leaves its successor alone.
     generation: u64,
+}
+
+/// Where a controller wants the audio, and its SRTP key.
+#[derive(Debug, Clone)]
+struct AudioEndpoint {
+    target: SocketAddr,
+    srtp_key: Vec<u8>,
+    ssrc: u32,
+}
+
+/// The audio a controller asked for.
+#[derive(Debug, Clone, Copy)]
+struct Audio {
+    sample_rate: u32,
+    packet_ms: u8,
+    payload_type: u8,
+    bitrate_kbps: u16,
 }
 
 /// The video a controller asked for.
@@ -217,6 +237,12 @@ impl Streaming {
             return Err(Status::InvalidValue);
         }
         let srtp_key = [key, salt].concat();
+        let audio_port = address.uint(4).map(|p| p as u16);
+        let audio_key = audio_srtp.as_ref().and_then(|a| {
+            let (key, salt) = (a.get(2)?, a.get(3)?);
+            (a.u8(1) == Some(0) && key.len() == 16 && salt.len() == 14)
+                .then(|| [key, salt].concat())
+        });
 
         let local = ctx.local.ip().to_canonical();
         let port = self.rtcp.port;
@@ -253,7 +279,15 @@ impl Streaming {
                 .tlv(4, Writer::new().u8(1, 0).bytes(2, key).bytes(3, salt))
                 .tlv(5, audio)
                 .u32(6, ssrc)
-                .u32(7, ssrc.wrapping_add(1) & 0x7fff_ffff);
+                .u32(7, audio_ssrc(ssrc));
+            let audio = match (audio_port, audio_key) {
+                (Some(port), Some(srtp_key)) if port != 0 => Some(AudioEndpoint {
+                    target: SocketAddr::new(ip, port),
+                    srtp_key,
+                    ssrc: audio_ssrc(ssrc),
+                }),
+                _ => None,
+            };
             state.sessions.insert(
                 id,
                 Session {
@@ -261,7 +295,9 @@ impl Streaming {
                     controller: SocketAddr::new(ip, video_port),
                     srtp_key,
                     ssrc,
+                    audio,
                     video: None,
+                    selected_audio: None,
                     running: None,
                     generation: 0,
                 },
@@ -286,6 +322,7 @@ impl Streaming {
             .ok_or(Status::InvalidValue)?;
         let command = control.u8(2).ok_or(Status::InvalidValue)?;
         let video = items.tlv(2).map(|v| parse_video(&v)).transpose()?;
+        let audio = items.tlv(3).and_then(|a| parse_audio(&a));
         self.lock().selected = raw;
         match command {
             0 => {
@@ -299,7 +336,7 @@ impl Streaming {
             }
             1 | 4 => {
                 let video = video.ok_or(Status::InvalidValue)?;
-                self.start(id, video)
+                self.start(id, video, audio)
             }
             2 => {
                 if let Some(s) = self.lock().sessions.get_mut(&id)
@@ -310,14 +347,23 @@ impl Streaming {
                 Ok(None)
             }
             3 => {
-                let video = self.lock().sessions.get(&id).and_then(|s| s.video);
-                self.start(id, video.ok_or(Status::InvalidValue)?)
+                let (video, audio) = self
+                    .lock()
+                    .sessions
+                    .get(&id)
+                    .map_or((None, None), |s| (s.video, s.selected_audio));
+                self.start(id, video.ok_or(Status::InvalidValue)?, audio)
             }
             _ => Err(Status::InvalidValue),
         }
     }
 
-    fn start(self: &Arc<Self>, id: [u8; 16], video: Video) -> Result<Option<Value>, Status> {
+    fn start(
+        self: &Arc<Self>,
+        id: [u8; 16],
+        video: Video,
+        audio: Option<Audio>,
+    ) -> Result<Option<Value>, Status> {
         if !self.camera_on() {
             tracing::info!(camera = %self.camera.id, "cannot stream: the camera is off in Home");
             return Err(Status::InsufficientPrivileges);
@@ -348,6 +394,10 @@ impl Streaming {
                 Input::Camera(sources.main.url.clone()),
             ),
         };
+        let has_audio = match &feed {
+            Some(feed) => feed.audio,
+            None => stream.audio.is_some(),
+        };
         let fps = stream.fps.map_or(video.fps, |f| {
             video.fps.min(u8::try_from(f).unwrap_or(u8::MAX))
         });
@@ -370,9 +420,24 @@ impl Streaming {
             mtu: video.mtu,
             srtp_key: session.srtp_key.clone(),
             target: session.controller,
+            audio: match (&session.audio, audio) {
+                (Some(endpoint), Some(audio)) if has_audio && self.camera.audio => {
+                    Some(LiveAudio {
+                        payload_type: audio.payload_type,
+                        ssrc: endpoint.ssrc,
+                        srtp_key: endpoint.srtp_key.clone(),
+                        target: endpoint.target,
+                        sample_rate: audio.sample_rate,
+                        bitrate_kbps: audio.bitrate_kbps,
+                        packet_ms: audio.packet_ms,
+                    })
+                }
+                _ => None,
+            },
         };
         let cancel = self.shutdown.child_token();
         session.video = Some(video);
+        session.selected_audio = audio;
         session.running = Some(cancel.clone());
         session.generation += 1;
         let generation = session.generation;
@@ -387,6 +452,7 @@ impl Streaming {
             height = video.height,
             fps,
             kbps = video.bitrate_kbps,
+            audio = live.audio.is_some(),
             "live stream started"
         );
         let this = self.clone();
@@ -409,7 +475,16 @@ impl Streaming {
     ) {
         let args = ffmpeg::live_args(self.ffmpeg.hwaccel, &live);
         let key = B64.encode(&live.srtp_key);
-        let secrets = [self.camera.password.expose(), key.as_str()];
+        let audio_key = live
+            .audio
+            .as_ref()
+            .map(|a| B64.encode(&a.srtp_key))
+            .unwrap_or_default();
+        let secrets = [
+            self.camera.password.expose(),
+            key.as_str(),
+            audio_key.as_str(),
+        ];
         let ffmpeg = async {
             let pipes = Pipes {
                 stdin: feed.is_some(),
@@ -547,8 +622,7 @@ pub fn supported_video() -> Value {
     b64(Writer::new().tlv(1, config).finish())
 }
 
-/// The SupportedAudioStreamConfiguration value. HomeKit insists on one; the bridge sends no
-/// audio yet, so it offers Opus, mono, at 16 kHz.
+/// The SupportedAudioStreamConfiguration value: the camera's audio as Opus, mono, at 16 kHz.
 pub fn supported_audio() -> Value {
     let params = Writer::new().u8(1, 1).u8(2, 0).u8(3, 1);
     let opus = Writer::new().u8(1, 3).tlv(2, params);
@@ -574,6 +648,31 @@ fn parse_video(v: &Items) -> Result<Video, Status> {
         bitrate_kbps: rtp.uint(3).unwrap_or(300) as u16,
         mtu: rtp.uint(5).map_or(1378, |m| m as u16),
     })
+}
+
+/// The selected audio: Opus only, as that is all the bridge offers.
+fn parse_audio(a: &Items) -> Option<Audio> {
+    if a.u8(1) != Some(3) {
+        return None;
+    }
+    let params = a.tlv(2)?;
+    let rtp = a.tlv(3)?;
+    let sample_rate = match params.u8(3) {
+        Some(0) => 8_000,
+        Some(2) => 24_000,
+        _ => 16_000,
+    };
+    Some(Audio {
+        sample_rate,
+        packet_ms: params.u8(4).unwrap_or(20),
+        payload_type: rtp.u8(1).unwrap_or(110),
+        bitrate_kbps: rtp.uint(3).map_or(24, |k| k.clamp(8, 64) as u16),
+    })
+}
+
+/// The audio's SSRC: one after the video's.
+fn audio_ssrc(video: u32) -> u32 {
+    video.wrapping_add(1) & 0x7fff_ffff
 }
 
 fn decode(value: &Value) -> Result<Items, Status> {

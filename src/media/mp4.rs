@@ -46,21 +46,65 @@ impl Splitter {
     }
 }
 
-/// Whether a fragment starts with a sync sample (a keyframe), which a decoder can begin at.
+/// The tracks an init segment declares, by their ids.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tracks {
+    pub video: Option<u32>,
+    pub audio: Option<u32>,
+}
+
+/// The video and audio tracks of an init segment: each `trak`'s id from its `tkhd`, and its
+/// kind from its `hdlr` (`vide` or `soun`).
+pub fn tracks(init: &[u8]) -> Tracks {
+    let mut tracks = Tracks::default();
+    let Some(moov) = child(init, b"moov") else {
+        return tracks;
+    };
+    for trak in children(moov, b"trak") {
+        let id = child(trak, b"tkhd")
+            .and_then(full_box)
+            .and_then(|(_, body)| {
+                // Creation and modification times come first: 32 bits each in version 0, 64 in 1.
+                let at = if trak_version(trak) == Some(1) { 16 } else { 8 };
+                u32_at(body, at)
+            });
+        let handler = child(trak, b"mdia")
+            .and_then(|m| child(m, b"hdlr"))
+            .and_then(|h| h.get(8..12));
+        match (id, handler) {
+            (Some(id), Some(b"vide")) if tracks.video.is_none() => tracks.video = Some(id),
+            (Some(id), Some(b"soun")) if tracks.audio.is_none() => tracks.audio = Some(id),
+            _ => {}
+        }
+    }
+    tracks
+}
+
+fn trak_version(trak: &[u8]) -> Option<u8> {
+    child(trak, b"tkhd").and_then(|t| t.first().copied())
+}
+
+/// Whether a fragment starts `track` with a sync sample (a keyframe), which a decoder can begin
+/// at. A fragment with nothing of `track`, such as one of audio, is not a keyframe.
 ///
 /// The fragment's headers say so, whatever the codec: the first sample's flags come from the
 /// `trun` box, else the `tfhd` box's defaults, and keyframes lack the "non-sync sample" flag.
 /// A fragment without flags is taken as no keyframe.
-pub fn is_keyframe(fragment: &[u8]) -> bool {
-    first_sample_flags(fragment).is_some_and(|f| f & NON_SYNC_SAMPLE == 0)
+pub fn is_keyframe(fragment: &[u8], track: u32) -> bool {
+    first_sample_flags(fragment, track).is_some_and(|f| f & NON_SYNC_SAMPLE == 0)
 }
 
 /// `sample_is_non_sync_sample` in ISO/IEC 14496-12's sample flags.
 const NON_SYNC_SAMPLE: u32 = 0x0001_0000;
 
-fn first_sample_flags(fragment: &[u8]) -> Option<u32> {
+fn first_sample_flags(fragment: &[u8], track: u32) -> Option<u32> {
     let moof = child(fragment, b"moof")?;
-    let traf = child(moof, b"traf")?;
+    let traf = children(moof, b"traf").into_iter().find(|traf| {
+        child(traf, b"tfhd")
+            .and_then(full_box)
+            .and_then(|(_, body)| u32_at(body, 0))
+            == Some(track)
+    })?;
     let trun = full_box(child(traf, b"trun")?)?;
     let (flags, body) = trun;
     // sample_count, then the data offset if present.
@@ -89,16 +133,26 @@ fn first_sample_flags(fragment: &[u8]) -> Option<u32> {
 }
 
 /// The payload of the first `kind` box among the boxes in `b`.
-fn child<'a>(mut b: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+fn child<'a>(b: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    children(b, kind).into_iter().next()
+}
+
+/// The payloads of every `kind` box among the boxes in `b`.
+fn children<'a>(mut b: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
+    let mut found = Vec::new();
     while let Ok(Some((k, size))) = box_at(b) {
-        let whole = b.get(..size)?;
+        let Some(whole) = b.get(..size) else {
+            break;
+        };
         if &k == kind {
             let header = if u32_at(whole, 0) == Some(1) { 16 } else { 8 };
-            return whole.get(header..);
+            if let Some(payload) = whole.get(header..) {
+                found.push(payload);
+            }
         }
         b = &b[size..];
     }
-    None
+    found
 }
 
 /// A full box's flags and the payload after its version and flags.
@@ -203,9 +257,9 @@ mod tests {
         // ...and a keyframe's run gives its own first-sample flags, after the data offset.
         let key = trun(0x5, &[0, 0, 0, 0x70, 0x02, 0, 0, 0]);
         let delta = trun(0x1, &[0, 0, 0, 0x70]);
-        expect_true!(is_keyframe(&fragment(tfhd.clone(), key)));
+        expect_true!(is_keyframe(&fragment(tfhd.clone(), key.clone()), 1));
         expect_false!(
-            is_keyframe(&fragment(tfhd.clone(), delta.clone())),
+            is_keyframe(&fragment(tfhd.clone(), delta.clone()), 1),
             "a delta frame"
         );
 
@@ -214,15 +268,57 @@ mod tests {
             &[0, 0, 0, 0x70, 0, 0, 0x0e, 0x10, 0, 0, 0, 9, 0x02, 0, 0, 0],
         );
         expect_true!(
-            is_keyframe(&fragment(tfhd.clone(), per_sample)),
+            is_keyframe(&fragment(tfhd.clone(), per_sample), 1),
             "flags given per sample"
         );
         let no_defaults = full(b"tfhd", 0x02_0000, &[0, 0, 0, 1]);
         expect_false!(
-            is_keyframe(&fragment(no_defaults, delta)),
+            is_keyframe(&fragment(no_defaults, delta), 1),
             "no flags at all"
         );
-        expect_false!(is_keyframe(&[0, 0, 0, 9]), "truncated");
+        expect_false!(is_keyframe(&[0, 0, 0, 9], 1), "truncated");
+        expect_false!(
+            is_keyframe(&fragment(tfhd.clone(), key), 2),
+            "nothing of track 2: an audio fragment, say"
+        );
+    }
+
+    #[gtest]
+    fn finds_the_video_and_audio_tracks() {
+        let full = |kind: &[u8; 4], version: u8, body: &[u8]| {
+            let mut payload = vec![version, 0, 0, 0];
+            payload.extend(body);
+            mp4_box(kind, &payload)
+        };
+        let trak = |id: u32, version: u8, handler: &[u8; 4]| {
+            let times = if version == 1 { 16 } else { 8 };
+            let mut tkhd = vec![0u8; times];
+            tkhd.extend(id.to_be_bytes());
+            tkhd.extend([0u8; 60]);
+            let mut hdlr = vec![0u8; 4];
+            hdlr.extend(handler);
+            hdlr.extend([0u8; 13]);
+            let mdia = mp4_box(b"mdia", &full(b"hdlr", 0, &hdlr));
+            mp4_box(b"trak", &[full(b"tkhd", version, &tkhd), mdia].concat())
+        };
+        let moov = mp4_box(
+            b"moov",
+            &[
+                mp4_box(b"mvhd", &[0; 100]),
+                trak(1, 0, b"vide"),
+                trak(2, 1, b"soun"),
+            ]
+            .concat(),
+        );
+        let init = [mp4_box(b"ftyp", b"isom"), moov].concat();
+        expect_that!(
+            tracks(&init),
+            eq(Tracks {
+                video: Some(1),
+                audio: Some(2)
+            })
+        );
+        expect_that!(tracks(b"nonsense"), eq(Tracks::default()));
     }
 
     #[gtest]

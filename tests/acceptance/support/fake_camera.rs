@@ -36,6 +36,8 @@ struct Shared {
     h265: bool,
     /// The camera has a Media2 service.
     media2: bool,
+    /// The main stream carries G.711 audio, as cameras with a microphone send.
+    audio: bool,
 }
 
 #[derive(Default)]
@@ -52,24 +54,30 @@ struct Inner {
 
 impl FakeCamera {
     pub async fn start() -> Self {
-        Self::serve(false, true).await
+        Self::serve(false, true, false).await
+    }
+
+    /// A camera with a microphone, whose main stream carries G.711 audio.
+    pub async fn start_with_audio() -> Self {
+        Self::serve(false, true, true).await
     }
 
     /// A camera whose main stream is H.265, as many cameras send by default, listed only in
     /// Media2.
     pub async fn start_h265() -> Self {
-        Self::serve(true, true).await
+        Self::serve(true, true, false).await
     }
 
     /// An older camera, with only the Media service.
     pub async fn start_without_media2() -> Self {
-        Self::serve(false, false).await
+        Self::serve(false, false, false).await
     }
 
-    async fn serve(h265: bool, media2: bool) -> Self {
+    async fn serve(h265: bool, media2: bool, audio: bool) -> Self {
         let state = Arc::new(Shared {
             h265,
             media2,
+            audio,
             ..Shared::default()
         });
         let app = Router::new()
@@ -233,11 +241,12 @@ async fn media(State(state): State<Arc<Shared>>, headers: HeaderMap, body: Strin
         let main = if state.h265 {
             String::new()
         } else {
-            profile("Profile_1", "mainStream", "H264", 1280, 720, 10)
+            let audio = if state.audio { AUDIO_ENCODER } else { "" };
+            profile("Profile_1", "mainStream", "H264", 1280, 720, 10, audio)
         };
         return soap(&format!(
             "<trt:GetProfilesResponse>{main}{}</trt:GetProfilesResponse>",
-            profile("Profile_2", "subStream", "H264", 320, 180, 15)
+            profile("Profile_2", "subStream", "H264", 320, 180, 15, "")
         ));
     }
     if body.contains("GetStreamUri") {
@@ -280,10 +289,11 @@ async fn media2_service(
     if body.contains("GetProfiles") {
         count(&state, "Media2 GetProfiles");
         let encoding = if state.h265 { "H265" } else { "H264" };
+        let audio = if state.audio { AUDIO_ENCODER2 } else { "" };
         return soap(&format!(
             "<tr2:GetProfilesResponse>{}{}</tr2:GetProfilesResponse>",
-            profile2("Profile_1", "mainStream", encoding, 1280, 720, 10),
-            profile2("Profile_2", "subStream", "H264", 320, 180, 15)
+            profile2("Profile_1", "mainStream", encoding, 1280, 720, 10, audio),
+            profile2("Profile_2", "subStream", "H264", 320, 180, 15, "")
         ));
     }
     if body.contains("GetStreamUri") {
@@ -488,10 +498,12 @@ fn authorize(state: &Shared, body: &str) -> Result<(), Response> {
 
 async fn main_stream(State(state): State<Arc<Shared>>) -> Response {
     count(&state, "main.ts");
-    let h265 = state.h265;
+    let (h265, audio) = (state.h265, state.audio);
     let video = tokio::task::spawn_blocking(move || {
         if h265 {
             h265_video().clone()
+        } else if audio {
+            audio_video().clone()
         } else {
             video().main.clone()
         }
@@ -531,15 +543,39 @@ fn h265_video() -> &'static Arc<Vec<u8>> {
     VIDEO.get_or_init(|| make_video("main.ts", "1280x720", "libx265"))
 }
 
+/// The main stream of a camera with a microphone, made once per test run.
+fn audio_video() -> &'static Arc<Vec<u8>> {
+    static VIDEO: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+    VIDEO.get_or_init(|| make_video_with("main.mkv", "1280x720", "libx264", true))
+}
+
 fn make_video(name: &str, size: &str, encoder: &str) -> Arc<Vec<u8>> {
+    make_video_with(name, size, encoder, false)
+}
+
+/// With `audio`, a tone as G.711 µ-law at 8 kHz beside the video, in Matroska, which holds
+/// G.711 where MPEG-TS cannot.
+fn make_video_with(name: &str, size: &str, encoder: &str, audio: bool) -> Arc<Vec<u8>> {
     let dir = tempfile::tempdir().expect("video dir");
     let path = dir.path().join(name);
-    let status = std::process::Command::new("ffmpeg")
+    let seconds = VIDEO_SECONDS.to_string();
+    let mut ffmpeg = std::process::Command::new("ffmpeg");
+    ffmpeg
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(format!("testsrc2=size={size}:rate=10"))
-        .args(["-t", &VIDEO_SECONDS.to_string()])
+        .arg(format!("testsrc2=size={size}:rate=10"));
+    if audio {
+        ffmpeg.args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000"]);
+    }
+    ffmpeg
+        .args(["-t", &seconds])
         .args(["-c:v", encoder, "-preset", "ultrafast", "-g", "10"])
-        .args(["-pix_fmt", "yuv420p", "-f", "mpegts"])
+        .args(["-pix_fmt", "yuv420p"]);
+    if audio {
+        ffmpeg.args(["-c:a", "pcm_mulaw", "-ac", "1", "-f", "matroska"]);
+    } else {
+        ffmpeg.args(["-f", "mpegts"]);
+    }
+    let status = ffmpeg
         .arg(&path)
         .status()
         .expect("run ffmpeg to make the test video");
@@ -596,16 +632,38 @@ fn count(state: &Shared, action: &str) {
         .or_default() += 1;
 }
 
-fn profile(token: &str, name: &str, encoding: &str, width: u32, height: u32, fps: u32) -> String {
+/// A Media profile's G.711 audio encoder, as Hikvision lists it.
+const AUDIO_ENCODER: &str = "<tt:AudioEncoderConfiguration token=\"AE_1\"><tt:Name>AudioEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>G711</tt:Encoding><tt:Bitrate>64</tt:Bitrate><tt:SampleRate>8</tt:SampleRate></tt:AudioEncoderConfiguration>";
+
+/// The same in Media2, which names G.711 µ-law `PCMU`.
+const AUDIO_ENCODER2: &str = "<tr2:AudioEncoder token=\"AE_1\"><tt:Name>AudioEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>PCMU</tt:Encoding><tt:Bitrate>64</tt:Bitrate><tt:SampleRate>8</tt:SampleRate></tr2:AudioEncoder>";
+
+fn profile(
+    token: &str,
+    name: &str,
+    encoding: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio: &str,
+) -> String {
     format!(
-        "<trt:Profiles token=\"{token}\" fixed=\"true\"><tt:Name>{name}</tt:Name><tt:VideoEncoderConfiguration token=\"VE_{token}\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{encoding}</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:Quality>3</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration></trt:Profiles>"
+        "<trt:Profiles token=\"{token}\" fixed=\"true\"><tt:Name>{name}</tt:Name><tt:VideoEncoderConfiguration token=\"VE_{token}\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{encoding}</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:Quality>3</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration>{audio}</trt:Profiles>"
     )
 }
 
 /// A Media2 profile: configurations under `Configurations`, the frame rate a decimal.
-fn profile2(token: &str, name: &str, encoding: &str, width: u32, height: u32, fps: u32) -> String {
+fn profile2(
+    token: &str,
+    name: &str,
+    encoding: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio: &str,
+) -> String {
     format!(
-        "<tr2:Profiles token=\"{token}\" fixed=\"true\"><tr2:Name>{name}</tr2:Name><tr2:Configurations><tr2:VideoSource token=\"VideoSourceToken\"><tt:Name>VideoSourceConfig</tt:Name><tt:UseCount>2</tt:UseCount><tt:SourceToken>VideoSource_1</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"{width}\" height=\"{height}\"></tt:Bounds></tr2:VideoSource><tr2:VideoEncoder token=\"VE_{token}\" GovLength=\"10\" Profile=\"Main\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{encoding}</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:RateControl ConstantBitRate=\"false\"><tt:FrameRateLimit>{fps}.000000</tt:FrameRateLimit><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tr2:VideoEncoder></tr2:Configurations></tr2:Profiles>"
+        "<tr2:Profiles token=\"{token}\" fixed=\"true\"><tr2:Name>{name}</tr2:Name><tr2:Configurations><tr2:VideoSource token=\"VideoSourceToken\"><tt:Name>VideoSourceConfig</tt:Name><tt:UseCount>2</tt:UseCount><tt:SourceToken>VideoSource_1</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"{width}\" height=\"{height}\"></tt:Bounds></tr2:VideoSource><tr2:VideoEncoder token=\"VE_{token}\" GovLength=\"10\" Profile=\"Main\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{encoding}</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:RateControl ConstantBitRate=\"false\"><tt:FrameRateLimit>{fps}.000000</tt:FrameRateLimit><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tr2:VideoEncoder>{audio}</tr2:Configurations></tr2:Profiles>"
     )
 }
 

@@ -39,6 +39,9 @@ cameras:
       # person, human, vehicle, animal, dogcat, objectsinside (intrusion), intrusion and crossed
       # (line crossing). A list here replaces it: [PeopleDetect] for people alone.
       # motion_topics: [motion, people, vehicle]
+      # Whether the camera's audio goes to live view and recordings (default true). A camera
+      # without a microphone needs nothing here: recordings with audio on get silence.
+      # audio: false
       # Seconds MotionDetected stays on after the last motion event.
       # motion_hold: 10
       # Whether the camera speaks ONVIF (default true). Without it, give streams.main (and

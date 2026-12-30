@@ -10,7 +10,7 @@ use crate::support::accessories::{iid, service, value};
 use crate::support::controller::{self, Controller, Session, tlv};
 use crate::support::data_stream::{DataStream, V};
 use crate::support::fake_camera::{FakeCamera, PASSWORD};
-use crate::support::hub::{selected, turn_on};
+use crate::support::hub::{recording_audio, selected, turn_on};
 use crate::support::runner::{Bridge, Config};
 
 const CODE: &str = "031-45-154";
@@ -108,6 +108,65 @@ async fn records_motion_with_the_prebuffer() -> Result<()> {
 #[tokio::test]
 async fn records_motion_from_an_h265_camera() -> Result<()> {
     records_motion(FakeCamera::start_h265().await).await
+}
+
+#[gtest]
+#[tokio::test]
+async fn records_the_cameras_audio() -> Result<()> {
+    let camera = FakeCamera::start_with_audio().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    turn_on(&mut session, &doc, 1280, 720).await.or_fail()?;
+    recording_audio(&mut session, &doc, true).await.or_fail()?;
+    bridge.wait_for_log("prebuffer full").await;
+
+    let segments = record(&mut session, &doc, &camera).await.or_fail()?;
+    let probe = ffprobe(&segments).await.or_fail()?;
+    expect_that!(
+        probe["streams"].as_array().map(|s| s
+            .iter()
+            .map(|s| s["codec_name"].clone())
+            .collect::<Vec<_>>()),
+        some(unordered_elements_are![
+            eq(&json!("h264")),
+            eq(&json!("aac"))
+        ])
+    );
+    expect_that!(
+        mean_volume(&segments).await.or_fail()?,
+        gt(-40.0),
+        "the camera's tone, not silence"
+    );
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn records_silence_from_a_camera_without_audio() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    turn_on(&mut session, &doc, 1280, 720).await.or_fail()?;
+    recording_audio(&mut session, &doc, true).await.or_fail()?;
+    bridge.wait_for_log("prebuffer full").await;
+
+    let segments = record(&mut session, &doc, &camera).await.or_fail()?;
+    let probe = ffprobe(&segments).await.or_fail()?;
+    expect_that!(
+        probe["streams"].as_array().map(|s| s
+            .iter()
+            .map(|s| s["codec_name"].clone())
+            .collect::<Vec<_>>()),
+        some(unordered_elements_are![
+            eq(&json!("h264")),
+            eq(&json!("aac"))
+        ]),
+        "HomeKit asked for audio, so the recording has a track"
+    );
+    expect_that!(mean_volume(&segments).await.or_fail()?, lt(-80.0));
+    bridge.stop().await;
+    Ok(())
 }
 
 #[gtest]
@@ -210,6 +269,55 @@ async fn receive(
         }
     }
     Ok(done)
+}
+
+/// Opens a recording on motion and receives its initialisation and first fragment.
+async fn record(
+    session: &mut Session,
+    doc: &Value,
+    camera: &FakeCamera,
+) -> anyhow::Result<Vec<Segment>> {
+    let mut stream = open_data_stream(session, doc).await?;
+    camera.motion(true);
+    stream.request("dataSend", "open", open_body(1)).await?;
+    let response = stream.next(Duration::from_secs(5)).await?;
+    anyhow::ensure!(
+        response.is("response", "dataSend", "open"),
+        "expected the open response, got {response:?}"
+    );
+    let segments = receive(&mut stream, 2, Duration::from_secs(20)).await?;
+    stream
+        .event(
+            "dataSend",
+            "close",
+            V::map(&[("streamId", V::Int(1)), ("reason", V::Int(0))]),
+        )
+        .await?;
+    Ok(segments)
+}
+
+/// The recording's audio's mean volume, in dB: about -91 for digital silence.
+async fn mean_volume(segments: &[Segment]) -> anyhow::Result<f64> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("recording.mp4");
+    std::fs::write(
+        &path,
+        segments
+            .iter()
+            .flat_map(|s| s.data.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    let out = tokio::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(&path)
+        .args(["-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .await?;
+    let log = String::from_utf8_lossy(&out.stderr);
+    log.lines()
+        .find_map(|l| l.split_once("mean_volume: ").map(|(_, v)| v))
+        .and_then(|v| v.trim_end_matches(" dB").trim().parse().ok())
+        .ok_or(anyhow::anyhow!("no mean volume in: {log}"))
 }
 
 /// ffprobe's view of the recording.

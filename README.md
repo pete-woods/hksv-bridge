@@ -9,15 +9,16 @@ URLs, and Xiongmai cameras (iCSee, XMEye) report motion over their own DVRIP pro
 
 ## Features
 
-- **Live view** in the Home app, over SRTP, with audio. It starts from the prebuffer when there is
-  one, so the picture appears at once.
+- **Live view** in the Home app, over SRTP, with the camera's audio as Opus if it has a
+  microphone. It starts from the prebuffer when there is one, so the picture appears at once.
 - **Snapshots** for the Home app's tiles and notifications: from the camera's snapshot URL, or
   taken from the video when it has none.
 - **Motion sensor**, driven by the camera's own motion events: ONVIF, or DVRIP for Xiongmai
   cameras, held on for a configurable time after the last one. Smart detections count too
   (people, vehicles, intrusion, line crossing), and `motion_topics` picks which.
 - **HomeKit Secure Video**: the last few seconds are kept in a prebuffer, and a recording sends
-  that and what follows to the home hub, encoded the way the hub asks.
+  that and what follows to the home hub, encoded the way the hub asks, with the camera's audio
+  as AAC when Home's recording audio is on.
 - **Camera on/off** from the Home app: turning the camera off ends live views and recordings and
   refuses snapshots.
 - **Many cameras**, each with its own pairing, port and identity.

@@ -115,6 +115,8 @@ pub struct Camera {
     pub dvrip_port: u16,
     /// Which events count as motion.
     pub motion_topics: crate::motion::Topics,
+    /// Whether the camera's audio goes to live view and recordings.
+    pub audio: bool,
     /// How long `MotionDetected` stays on after the camera's last motion event.
     pub motion_hold: Duration,
 }
@@ -341,6 +343,7 @@ struct CameraSpec {
     /// Words, one of which an event's topic must contain to count as motion. Replaces the
     /// default list.
     motion_topics: Option<Vec<String>>,
+    audio: Option<bool>,
     /// Seconds.
     motion_hold: Option<u64>,
 }
@@ -385,6 +388,7 @@ fn camera(id: String, spec: CameraSpec) -> Result<Camera, Error> {
             .motion_topics
             .map(crate::motion::Topics::new)
             .unwrap_or_default(),
+        audio: spec.audio.unwrap_or(true),
         motion_hold: Duration::from_secs(spec.motion_hold.unwrap_or(10)),
     })
 }
@@ -422,6 +426,7 @@ mod tests {
         expect_that!(cam.name, eq("Front Door"));
         expect_that!(cam.password.expose(), eq("hunter2"));
         expect_true!(cam.onvif);
+        expect_true!(cam.audio, "audio is on by default");
         expect_that!(cam.events, eq(Events::Onvif));
         expect_that!(cam.onvif_url(), eq("http://10.0.0.2/onvif/device_service"));
         expect_that!(cfg.port(0), eq(51830));
@@ -433,11 +438,12 @@ mod tests {
     #[gtest]
     fn parses_a_camera_without_onvif() -> Result<()> {
         let cfg = Config::parse(
-            "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      onvif: false\n      streams:\n        main: rtsp://h/0\n",
+            "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      onvif: false\n      audio: false\n      streams:\n        main: rtsp://h/0\n",
         )
         .or_fail()?;
         let cam = &cfg.cameras[0];
         expect_false!(cam.onvif);
+        expect_false!(cam.audio);
         expect_that!(cam.events, eq(Events::None), "no ONVIF, so no ONVIF events");
         expect_that!(cam.dvrip_port, eq(34567));
         expect_that!(cam.streams.main, some(eq("rtsp://h/0")));
@@ -537,6 +543,7 @@ mod tests {
             events: Events::Onvif,
             dvrip_port: 34567,
             motion_topics: crate::motion::Topics::default(),
+            audio: true,
             motion_hold: Duration::from_secs(10),
         };
         expect_that!(
