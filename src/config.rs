@@ -113,6 +113,8 @@ pub struct Camera {
     pub events: Events,
     /// The DVRIP port, for `events: dvrip`.
     pub dvrip_port: u16,
+    /// Which events count as motion.
+    pub motion_topics: crate::motion::Topics,
     /// How long `MotionDetected` stays on after the camera's last motion event.
     pub motion_hold: Duration,
 }
@@ -336,6 +338,9 @@ struct CameraSpec {
     /// Defaults to ONVIF's events, or none without ONVIF.
     events: Option<Events>,
     dvrip_port: Option<u16>,
+    /// Words, one of which an event's topic must contain to count as motion. Replaces the
+    /// default list.
+    motion_topics: Option<Vec<String>>,
     /// Seconds.
     motion_hold: Option<u64>,
 }
@@ -376,6 +381,10 @@ fn camera(id: String, spec: CameraSpec) -> Result<Camera, Error> {
         streams: spec.streams,
         events,
         dvrip_port: spec.dvrip_port.unwrap_or(crate::dvrip::DEFAULT_PORT),
+        motion_topics: spec
+            .motion_topics
+            .map(crate::motion::Topics::new)
+            .unwrap_or_default(),
         motion_hold: Duration::from_secs(spec.motion_hold.unwrap_or(10)),
     })
 }
@@ -432,6 +441,22 @@ mod tests {
         expect_that!(cam.events, eq(Events::None), "no ONVIF, so no ONVIF events");
         expect_that!(cam.dvrip_port, eq(34567));
         expect_that!(cam.streams.main, some(eq("rtsp://h/0")));
+        Ok(())
+    }
+
+    #[gtest]
+    fn parses_motion_topics() -> Result<()> {
+        let cfg = Config::parse(
+            "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      motion_topics: [PeopleDetect, VehicleDetect]\n",
+        )
+        .or_fail()?;
+        expect_that!(
+            cfg.cameras[0].motion_topics,
+            eq(&crate::motion::Topics::new([
+                "PeopleDetect",
+                "VehicleDetect"
+            ]))
+        );
         Ok(())
     }
 
@@ -511,6 +536,7 @@ mod tests {
             streams: Streams::default(),
             events: Events::Onvif,
             dvrip_port: 34567,
+            motion_topics: crate::motion::Topics::default(),
             motion_hold: Duration::from_secs(10),
         };
         expect_that!(

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{self, Events};
 use crate::dvrip;
 use crate::motion;
+use crate::onvif::events::Activity;
 use crate::onvif::{self, DeviceInfo, Profile};
 use crate::redact;
 
@@ -190,8 +191,11 @@ async fn follow_events(
         backoff.reset();
         for n in messages {
             tracing::trace!(camera = %config.id, topic = %n.topic, data = ?n.data, "event");
-            if let Some(active) = n.motion() {
-                motion.report(&n.topic, active);
+            match n.motion(&config.motion_topics) {
+                Some(Activity::Started) => motion.report(&n.topic, true),
+                Some(Activity::Ended) => motion.report(&n.topic, false),
+                Some(Activity::Moment) => motion.pulse(&n.topic),
+                None => {}
             }
         }
     }
@@ -221,7 +225,7 @@ async fn follow_dvrip(
         match alarm {
             Ok(alarm) => {
                 tracing::trace!(camera = %config.id, event = %alarm.event, active = alarm.active, "alarm");
-                if alarm.is_motion() {
+                if config.motion_topics.matches(&alarm.event) {
                     motion.report(&alarm.event, alarm.active);
                     if alarm.active {
                         active.insert(alarm.event);
@@ -390,6 +394,7 @@ mod tests {
             streams: config::Streams::default(),
             events: Events::Onvif,
             dvrip_port: 34567,
+            motion_topics: crate::motion::Topics::default(),
             motion_hold: Duration::from_secs(10),
         };
         expect_that!(

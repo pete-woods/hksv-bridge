@@ -14,7 +14,8 @@ URLs, and Xiongmai cameras (iCSee, XMEye) report motion over their own DVRIP pro
 - **Snapshots** for the Home app's tiles and notifications: from the camera's snapshot URL, or
   taken from the video when it has none.
 - **Motion sensor**, driven by the camera's own motion events: ONVIF, or DVRIP for Xiongmai
-  cameras, held on for a configurable time after the last one.
+  cameras, held on for a configurable time after the last one. Smart detections count too
+  (people, vehicles, intrusion, line crossing), and `motion_topics` picks which.
 - **HomeKit Secure Video**: the last few seconds are kept in a prebuffer, and a recording sends
   that and what follows to the home hub, encoded the way the hub asks.
 - **Camera on/off** from the Home app: turning the camera off ends live views and recordings and

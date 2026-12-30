@@ -11,6 +11,49 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// Which events count as motion: those whose topic, or DVRIP event name, contains one of these
+/// words, ignoring case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topics(Vec<String>);
+
+impl Topics {
+    /// Motion, and the smart detections cameras report beside it: people, vehicles and animals
+    /// (Reolink's `PeopleDetect`, Xiongmai's `HumanDetect`), intrusion (`FieldDetector/
+    /// ObjectsInside`) and line crossing (`LineDetector/Crossed`).
+    pub const DEFAULT: [&str; 10] = [
+        "motion",
+        "people",
+        "person",
+        "human",
+        "vehicle",
+        "animal",
+        "dogcat",
+        "objectsinside",
+        "intrusion",
+        "crossed",
+    ];
+
+    pub fn new(words: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self(
+            words
+                .into_iter()
+                .map(|w| w.into().to_ascii_lowercase())
+                .collect(),
+        )
+    }
+
+    pub fn matches(&self, topic: &str) -> bool {
+        let topic = topic.to_ascii_lowercase();
+        self.0.iter().any(|w| topic.contains(w.as_str()))
+    }
+}
+
+impl Default for Topics {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT)
+    }
+}
+
 /// Reports motion events. Cheap to clone.
 #[derive(Clone)]
 pub struct Reporter {
@@ -21,6 +64,13 @@ impl Reporter {
     /// Reports that `topic` is (or is no longer) detecting motion.
     pub fn report(&self, topic: &str, active: bool) {
         let _ = self.tx.send((topic.to_string(), active));
+    }
+
+    /// Reports a moment of motion on `topic`, such as a line crossed, which has no end of its
+    /// own: it ends after the hold time.
+    pub fn pulse(&self, topic: &str) {
+        self.report(topic, true);
+        self.report(topic, false);
     }
 }
 
@@ -105,6 +155,53 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(2)).await;
         expect_that!(*state.borrow(), eq(false), "after the hold time");
 
+        shutdown.cancel();
+    }
+
+    #[gtest]
+    fn matches_motion_and_smart_detections() {
+        let topics = Topics::default();
+        for topic in [
+            "RuleEngine/CellMotionDetector/Motion",
+            "VideoSource/MotionAlarm",
+            "RuleEngine/FieldDetector/ObjectsInside",
+            "RuleEngine/LineDetector/Crossed",
+            "RuleEngine/MyRuleDetector/PeopleDetect",
+            "RuleEngine/MyRuleDetector/VehicleDetect",
+            "VideoMotion",
+            "appEventHumanDetectAlarm",
+        ] {
+            expect_true!(topics.matches(topic), "{topic}");
+        }
+        for topic in [
+            "RuleEngine/TamperDetector/Tamper",
+            "RuleEngine/MyRuleDetector/Visitor",
+            "VideoBlind",
+            "Device/Trigger/DigitalInput",
+        ] {
+            expect_false!(topics.matches(topic), "{topic}");
+        }
+        let people = Topics::new(["PeopleDetect"]);
+        expect_true!(people.matches("RuleEngine/MyRuleDetector/PeopleDetect"));
+        expect_false!(
+            people.matches("RuleEngine/CellMotionDetector/Motion"),
+            "a list of its own replaces the default"
+        );
+    }
+
+    #[gtest]
+    #[tokio::test(start_paused = true)]
+    async fn ends_a_pulse_after_the_hold_time() {
+        let shutdown = CancellationToken::new();
+        let (reporter, mut state) = track("cam", Duration::from_secs(10), shutdown.clone());
+
+        reporter.pulse("RuleEngine/LineDetector/Crossed");
+        let _ = state.changed().await;
+        expect_that!(*state.borrow(), eq(true));
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        expect_that!(*state.borrow(), eq(true), "within the hold time");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        expect_that!(*state.borrow(), eq(false), "after the hold time");
         shutdown.cancel();
     }
 

@@ -78,14 +78,6 @@ pub struct Alarm {
     pub active: bool,
 }
 
-impl Alarm {
-    /// Whether the alarm is about something moving: motion, or a person detected.
-    pub fn is_motion(&self) -> bool {
-        let event = self.event.to_ascii_lowercase();
-        event.contains("motion") || event.contains("human")
-    }
-}
-
 /// A logged-in connection, following the camera's alarms.
 pub struct Connection {
     addr: String,
@@ -352,12 +344,8 @@ mod tests {
                 active: true
             })
         );
-        expect_true!(start.is_motion());
         let stop = alarm(&body("appEventHumanDetectAlarm", "Stop").or_fail()?).or_fail()?;
         expect_false!(stop.active);
-        expect_true!(stop.is_motion(), "a person detected counts as motion");
-        let blind = alarm(&body("VideoBlind", "Start").or_fail()?).or_fail()?;
-        expect_false!(blind.is_motion(), "a covered lens is not motion");
         expect_that!(alarm(&json!({"Name": "KeepAlive", "Ret": 100})), none());
         Ok(())
     }

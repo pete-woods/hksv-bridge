@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::{Client, Error, Result};
+use crate::motion::Topics;
 use crate::xml::{self, Element};
 
 /// How long a subscription lasts before it must be renewed.
@@ -27,27 +28,56 @@ impl Notification {
             .map(|(_, v)| v.as_str())
     }
 
-    /// The motion state this notification reports, if it is about motion.
+    /// What this notification says about motion, if its topic is one of `topics`.
     ///
-    /// Covers the standard topics, `VideoSource/MotionAlarm` (`State`) and
-    /// `RuleEngine/CellMotionDetector/Motion` (`IsMotion`), and vendor topics that name motion and
-    /// carry one boolean.
-    pub fn motion(&self) -> Option<bool> {
-        let topic = self.topic.to_ascii_lowercase();
-        if !topic.contains("motion") {
+    /// The state comes from the standard items, `IsMotion` (`CellMotionDetector`), `State`
+    /// (`MotionAlarm`, and vendors' detections) and `IsInside` (`FieldDetector`), or from the one
+    /// boolean a vendor's topic carries. A change with no boolean at all, such as
+    /// `LineDetector/Crossed` with its `ObjectId`, is a moment of motion.
+    pub fn motion(&self, topics: &Topics) -> Option<Activity> {
+        if !topics.matches(&self.topic) {
             return None;
         }
-        for key in ["IsMotion", "State", "Motion", "motion", "state"] {
-            if let Some(v) = self.data(key) {
-                return parse_bool(v);
+        let state = ["IsMotion", "State", "IsInside", "Motion", "motion", "state"]
+            .iter()
+            .find_map(|key| self.data(key))
+            .map(parse_bool);
+        let state = match state {
+            Some(parsed) => parsed,
+            None => {
+                // Only words: a vendor's numbers, such as an object's id, are not states.
+                let word = |v: &String| match v.to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                let mut bools = self.data.iter().filter_map(|(_, v)| word(v));
+                match (bools.next(), bools.next()) {
+                    (Some(b), None) => Some(b),
+                    (None, None) if self.operation.as_deref() != Some("Initialized") => {
+                        return Some(Activity::Moment);
+                    }
+                    _ => None,
+                }
             }
-        }
-        let mut bools = self.data.iter().filter_map(|(_, v)| parse_bool(v));
-        match (bools.next(), bools.next()) {
-            (Some(b), None) => Some(b),
-            _ => None,
-        }
+        };
+        state.map(|on| {
+            if on {
+                Activity::Started
+            } else {
+                Activity::Ended
+            }
+        })
     }
+}
+
+/// What a notification says about motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Started,
+    Ended,
+    /// Something happened, with no start or end of its own.
+    Moment,
 }
 
 /// A pull-point subscription.
@@ -206,10 +236,60 @@ mod tests {
         assert_that!(got, len(eq(3)));
         expect_that!(got[0].topic, eq("RuleEngine/CellMotionDetector/Motion"));
         expect_that!(got[0].operation.as_deref(), some(eq("Changed")));
-        expect_that!(got[0].motion(), some(eq(true)));
+        let topics = Topics::default();
+        expect_that!(got[0].motion(&topics), some(eq(Activity::Started)));
         expect_that!(got[1].topic, eq("VideoSource/MotionAlarm"));
-        expect_that!(got[1].motion(), some(eq(false)));
-        expect_that!(got[2].motion(), none(), "tamper is not motion");
+        expect_that!(got[1].motion(&topics), some(eq(Activity::Ended)));
+        expect_that!(got[2].motion(&topics), none(), "tamper is not motion");
+        Ok(())
+    }
+
+    #[gtest]
+    fn reads_smart_detections() -> Result<()> {
+        let message = |topic: &str, operation: &str, items: &str| {
+            format!(
+                r#"<wsnt:NotificationMessage><wsnt:Topic Dialect="d">tns1:{topic}</wsnt:Topic><wsnt:Message><tt:Message PropertyOperation="{operation}"><tt:Source><tt:SimpleItem Name="Rule" Value="R"/></tt:Source><tt:Data>{items}</tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>"#
+            )
+        };
+        let body = [
+            message(
+                "RuleEngine/FieldDetector/ObjectsInside",
+                "Changed",
+                r#"<tt:SimpleItem Name="IsInside" Value="true"/>"#,
+            ),
+            message(
+                "RuleEngine/LineDetector/Crossed",
+                "Changed",
+                r#"<tt:SimpleItem Name="ObjectId" Value="12"/>"#,
+            ),
+            message(
+                "RuleEngine/MyRuleDetector/PeopleDetect",
+                "Changed",
+                r#"<tt:SimpleItem Name="State" Value="false"/>"#,
+            ),
+            message(
+                "RuleEngine/LineDetector/Crossed",
+                "Initialized",
+                r#"<tt:SimpleItem Name="ObjectId" Value="0"/>"#,
+            ),
+        ]
+        .concat();
+        let got = parse_pull_response(&format!(
+            r#"<env:Envelope xmlns:env="e" xmlns:wsnt="w" xmlns:tt="t" xmlns:tns1="n"><env:Body><tev:PullMessagesResponse xmlns:tev="v">{body}</tev:PullMessagesResponse></env:Body></env:Envelope>"#
+        ))
+        .or_fail()?;
+        let topics = Topics::default();
+        let activity: Vec<_> = got.iter().map(|n| n.motion(&topics)).collect();
+        expect_that!(
+            activity,
+            elements_are![
+                some(eq(Activity::Started)),
+                some(eq(Activity::Moment)),
+                some(eq(Activity::Ended)),
+                none()
+            ],
+            "intrusion, a line crossed, people gone, and a crossing's state on subscribe"
+        );
         Ok(())
     }
 }

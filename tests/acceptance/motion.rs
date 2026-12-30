@@ -63,6 +63,78 @@ async fn reports_motion_to_homekit() -> Result<()> {
 
 #[gtest]
 #[tokio::test]
+async fn reports_only_the_motion_topics_asked_for() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(
+        &camera,
+        PASSWORD,
+        "      motion_hold: 1\n      motion_topics: [PeopleDetect, Crossed]\n",
+    )
+    .start()
+    .await;
+    let controller = Controller::new("controller-1");
+    let paired = controller
+        .pair(bridge.hap_addr().await, CODE)
+        .await
+        .or_fail()?;
+    let mut session = controller.connect(&paired).await.or_fail()?;
+    let doc = session.get_json("/accessories").await.or_fail()?;
+    let detected = iid(&doc, MOTION_SENSOR, MOTION_DETECTED).or_fail()?;
+    let subscribed = session
+        .put(json!([{"aid": 1, "iid": detected, "ev": true}]))
+        .await
+        .or_fail()?;
+    assert_that!(subscribed.status, eq(204));
+    camera.wait_for_subscriptions(1).await;
+
+    camera.motion(true);
+    expect_that!(
+        session.next_event(Duration::from_secs(3)).await,
+        err(anything()),
+        "plain motion is not among the topics"
+    );
+
+    camera.event("RuleEngine/MyRuleDetector/PeopleDetect", "State", true);
+    let on = session
+        .next_event(Duration::from_secs(10))
+        .await
+        .or_fail()?;
+    expect_that!(on, eq(&json!([{"aid": 1, "iid": detected, "value": true}])));
+    camera.event("RuleEngine/MyRuleDetector/PeopleDetect", "State", false);
+    let off = session
+        .next_event(Duration::from_secs(10))
+        .await
+        .or_fail()?;
+    expect_that!(
+        off,
+        eq(&json!([{"aid": 1, "iid": detected, "value": false}]))
+    );
+
+    camera.event("RuleEngine/LineDetector/Crossed", "ObjectId", 7);
+    let crossed = session
+        .next_event(Duration::from_secs(10))
+        .await
+        .or_fail()?;
+    expect_that!(
+        crossed,
+        eq(&json!([{"aid": 1, "iid": detected, "value": true}])),
+        "a line crossed is a moment of motion"
+    );
+    let over = session
+        .next_event(Duration::from_secs(10))
+        .await
+        .or_fail()?;
+    expect_that!(
+        over,
+        eq(&json!([{"aid": 1, "iid": detected, "value": false}])),
+        "which ends after the hold time"
+    );
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
 async fn reports_dvrip_alarms_as_motion() -> Result<()> {
     let camera = FakeCamera::start().await;
     let dvrip = FakeDvrip::start().await;

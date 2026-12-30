@@ -96,12 +96,13 @@ impl FakeCamera {
 
     /// Fires a `CellMotionDetector/Motion` event at every subscriber.
     pub fn motion(&self, active: bool) {
-        let msg = notification(
-            "tns1:RuleEngine/CellMotionDetector/Motion",
-            "Changed",
-            "IsMotion",
-            active,
-        );
+        self.event("RuleEngine/CellMotionDetector/Motion", "IsMotion", active);
+    }
+
+    /// Fires a change of `topic` (without its `tns1:` prefix) at every subscriber, with one data
+    /// item.
+    pub fn event(&self, topic: &str, item: &str, value: impl std::fmt::Display) {
+        let msg = notification(&format!("tns1:{topic}"), "Changed", item, value);
         let mut inner = self.state.inner.lock().expect("lock");
         for queue in inner.pull_points.values_mut() {
             queue.push(msg.clone());
@@ -540,7 +541,7 @@ fn profile(token: &str, name: &str, encoding: &str, width: u32, height: u32, fps
     )
 }
 
-fn notification(topic: &str, operation: &str, item: &str, value: bool) -> String {
+fn notification(topic: &str, operation: &str, item: &str, value: impl std::fmt::Display) -> String {
     format!(
         "<wsnt:NotificationMessage><wsnt:Topic Dialect=\"http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet\">{topic}</wsnt:Topic><wsnt:Message><tt:Message UtcTime=\"2026-12-30T11:40:10Z\" PropertyOperation=\"{operation}\"><tt:Source><tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"VideoSourceToken\"/><tt:SimpleItem Name=\"Rule\" Value=\"MyMotionDetectorRule\"/></tt:Source><tt:Data><tt:SimpleItem Name=\"{item}\" Value=\"{value}\"/></tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>"
     )
