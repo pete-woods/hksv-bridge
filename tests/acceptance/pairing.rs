@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use googletest::prelude::*;
-use serde_json::{Value, json};
+use serde_json::json;
 
+use crate::support::accessories::{service, value};
 use crate::support::controller::{self, Controller, Plain, Refused};
 use crate::support::fake_camera::{FakeCamera, PASSWORD};
 use crate::support::runner::Config;
@@ -195,19 +196,4 @@ async fn manages_pairings() -> Result<()> {
     );
     bridge.stop().await;
     Ok(())
-}
-
-fn service<'a>(doc: &'a Value, kind: &str) -> Option<&'a Value> {
-    doc["accessories"][0]["services"]
-        .as_array()?
-        .iter()
-        .find(|s| s["type"] == kind)
-}
-
-fn value<'a>(service: &'a Value, kind: &str) -> Option<&'a Value> {
-    service["characteristics"]
-        .as_array()?
-        .iter()
-        .find(|c| c["type"] == kind)
-        .and_then(|c| c.get("value"))
 }

@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 mod support;
 
+mod motion;
 mod onvif;
 mod pairing;
 mod startup;

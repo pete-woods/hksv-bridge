@@ -46,7 +46,7 @@ pub async fn run(
     let mut tasks = tokio::task::JoinSet::new();
     for (i, cfg) in config.cameras.iter().enumerate() {
         let camera = camera::Camera::start(cfg.clone(), http.clone(), shutdown.clone());
-        let db = camera::accessory::database(&cfg.name, &camera.sources);
+        let db = camera::accessory::database(&camera);
         let mut store = hap::store::Store::open(&state_dir, &cfg.id)
             .with_context(|| format!("loading pairing state for camera {}", cfg.id))?;
         store.track_database(db.shape_hash())?;
@@ -67,6 +67,11 @@ pub async fn run(
         let port = listener.local_addr()?.port();
         tracing::info!(camera = %cfg.id, name = %cfg.name, port, "camera configured");
 
+        tasks.spawn(camera::accessory::forward_motion(
+            accessory.db.clone(),
+            camera.motion.clone(),
+            shutdown.clone(),
+        ));
         tasks.spawn(hap::server::serve(
             listener,
             accessory.clone(),

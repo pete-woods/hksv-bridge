@@ -5,13 +5,18 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::Sources;
+use tokio_util::sync::CancellationToken;
+
+use super::{Camera, Sources};
+use crate::config::Events;
 use crate::hap::accessory::{Characteristic, Database, Format, Perms, Service, Status};
 use crate::hap::types::{characteristic as ch, service as svc};
 
 /// Builds the camera's accessory database. Information the camera reports over ONVIF is read
 /// live, so it appears once discovery succeeds.
-pub fn database(name: &str, sources: &watch::Receiver<Option<Arc<Sources>>>) -> Arc<Database> {
+pub fn database(camera: &Camera) -> Arc<Database> {
+    let name = camera.config.name.as_str();
+    let sources = &camera.sources;
     let info = |pick: fn(&Sources) -> String, fallback: &'static str| {
         let sources = sources.clone();
         Characteristic::new("", Format::String, Perms::R).on_read(move |_| {
@@ -28,7 +33,7 @@ pub fn database(name: &str, sources: &watch::Receiver<Option<Arc<Sources>>>) -> 
         c.kind = kind;
         c
     };
-    Database::new(vec![
+    let mut services = vec![
         Service::new(svc::ACCESSORY_INFORMATION)
             .with(
                 Characteristic::new(ch::IDENTIFY, Format::Bool, Perms::W)
@@ -53,7 +58,33 @@ pub fn database(name: &str, sources: &watch::Receiver<Option<Arc<Sources>>>) -> 
             )),
         Service::new(svc::PROTOCOL_INFORMATION)
             .with(Characteristic::new(ch::VERSION, Format::String, Perms::R).value("1.1.0")),
-    ])
+    ];
+    if camera.config.events != Events::None {
+        services.push(
+            Service::new(svc::MOTION_SENSOR).tag("motion").with(
+                Characteristic::new(ch::MOTION_DETECTED, Format::Bool, Perms::RE).value(false),
+            ),
+        );
+    }
+    Database::new(services)
+}
+
+/// Keeps `MotionDetected` in step with the camera's motion, until `shutdown`.
+pub async fn forward_motion(
+    db: Arc<Database>,
+    mut motion: watch::Receiver<bool>,
+    shutdown: CancellationToken,
+) {
+    let Some(detected) = db.handle(svc::MOTION_SENSOR, ch::MOTION_DETECTED) else {
+        return;
+    };
+    loop {
+        detected.set(*motion.borrow_and_update());
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = motion.changed() => if r.is_err() { return },
+        }
+    }
 }
 
 /// HAP wants a firmware revision of the form `x[.y[.z]]`: `V5.5.82 build 190909` → `5.5.82`.
