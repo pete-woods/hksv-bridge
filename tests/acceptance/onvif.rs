@@ -27,6 +27,32 @@ async fn discovers_streams_over_onvif() {
     expect_that!(line, contains_substring("model=DS-2CD2342WD-I"));
     expect_that!(camera.refused(), eq(0));
     expect_that!(camera.calls("GetServices"), eq(1));
+    expect_that!(camera.calls("Media2 GetProfiles"), eq(1), "Media2 first");
+    expect_that!(camera.calls("Media2 GetStreamUri"), eq(2), "main and sub");
+    expect_that!(camera.calls("Media2 GetSnapshotUri"), eq(1));
+    expect_that!(camera.calls("GetProfiles"), eq(0), "no need for Media");
+    bridge.stop().await;
+}
+
+#[gtest]
+#[tokio::test]
+async fn discovers_streams_over_media_without_media2() {
+    let camera = FakeCamera::start_without_media2().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+
+    let line = bridge.wait_for_log("discovered streams").await;
+
+    expect_that!(
+        line,
+        contains_substring(format!("main={}", camera.url("/main.ts")))
+    );
+    expect_that!(
+        line,
+        contains_substring(format!("snapshot={}", camera.url("/snapshot.jpg")))
+    );
+    expect_that!(camera.calls("GetProfiles"), eq(1));
+    expect_that!(camera.calls("GetStreamUri"), eq(2));
+    expect_that!(camera.calls("Media2 GetProfiles"), eq(0), "not offered");
     bridge.stop().await;
 }
 

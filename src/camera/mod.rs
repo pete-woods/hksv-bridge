@@ -274,7 +274,7 @@ pub async fn discover(client: &onvif::Client, config: &config::Camera) -> onvif:
     let stream = async |p: &Profile, override_url: &Option<String>| -> onvif::Result<Stream> {
         let url = match override_url {
             Some(u) => u.clone(),
-            None => client.stream_uri(&p.token).await?,
+            None => client.stream_uri(p).await?,
         };
         let v = p.video.clone().unwrap_or_else(|| onvif::Video {
             encoding: "H264".into(),
@@ -299,7 +299,7 @@ pub async fn discover(client: &onvif::Client, config: &config::Camera) -> onvif:
     };
     let snapshot = match &config.streams.snapshot {
         Some(u) => Some(u.clone()),
-        None => client.snapshot_uri(&main_profile.token).await.ok(),
+        None => client.snapshot_uri(main_profile).await.ok(),
     };
     Ok(Sources {
         info,

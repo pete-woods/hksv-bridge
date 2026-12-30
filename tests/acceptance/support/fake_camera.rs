@@ -31,8 +31,11 @@ pub struct FakeCamera {
 struct Shared {
     inner: Mutex<Inner>,
     queued: Notify,
-    /// The main stream is H.265 rather than H.264.
+    /// The main stream is H.265 rather than H.264, and, as on newer cameras, only Media2
+    /// lists it.
     h265: bool,
+    /// The camera has a Media2 service.
+    media2: bool,
 }
 
 #[derive(Default)]
@@ -49,22 +52,30 @@ struct Inner {
 
 impl FakeCamera {
     pub async fn start() -> Self {
-        Self::serve(false).await
+        Self::serve(false, true).await
     }
 
-    /// A camera whose main stream is H.265, as many cameras send by default.
+    /// A camera whose main stream is H.265, as many cameras send by default, listed only in
+    /// Media2.
     pub async fn start_h265() -> Self {
-        Self::serve(true).await
+        Self::serve(true, true).await
     }
 
-    async fn serve(h265: bool) -> Self {
+    /// An older camera, with only the Media service.
+    pub async fn start_without_media2() -> Self {
+        Self::serve(false, false).await
+    }
+
+    async fn serve(h265: bool, media2: bool) -> Self {
         let state = Arc::new(Shared {
             h265,
+            media2,
             ..Shared::default()
         });
         let app = Router::new()
             .route("/onvif/device_service", post(device))
             .route("/onvif/Media", post(media))
+            .route("/onvif/Media2", post(media2_service))
             .route("/onvif/Events", post(events))
             .route("/onvif/Events/pull/{id}", post(pull_point))
             .route("/snapshot.jpg", get(snapshot))
@@ -184,13 +195,19 @@ async fn device(State(state): State<Arc<Shared>>, body: String) -> Response {
         count(&state, "GetServices");
         // Advertise the camera's own LAN address, as cameras do; the bridge must keep using the
         // address it reached the device service on.
-        return soap(
+        let media2 = if state.media2 {
+            "<tds:Service><tds:Namespace>http://www.onvif.org/ver20/media/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.1/onvif/Media2</tds:XAddr></tds:Service>"
+        } else {
+            ""
+        };
+        return soap(&format!(
             "<tds:GetServicesResponse>\
              <tds:Service><tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.1/onvif/device_service</tds:XAddr></tds:Service>\
              <tds:Service><tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.1/onvif/Media</tds:XAddr></tds:Service>\
+             {media2}\
              <tds:Service><tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.1/onvif/Events</tds:XAddr></tds:Service>\
-             </tds:GetServicesResponse>",
-        );
+             </tds:GetServicesResponse>"
+        ));
     }
     if body.contains("GetDeviceInformation") {
         count(&state, "GetDeviceInformation");
@@ -212,16 +229,14 @@ async fn media(State(state): State<Arc<Shared>>, headers: HeaderMap, body: Strin
         .to_string();
     if body.contains("GetProfiles") {
         count(&state, "GetProfiles");
+        // Newer cameras list their H.265 profiles only in Media2.
+        let main = if state.h265 {
+            String::new()
+        } else {
+            profile("Profile_1", "mainStream", "H264", 1280, 720, 10)
+        };
         return soap(&format!(
-            "<trt:GetProfilesResponse>{}{}</trt:GetProfilesResponse>",
-            profile(
-                "Profile_1",
-                "mainStream",
-                if state.h265 { "H265" } else { "H264" },
-                1280,
-                720,
-                10
-            ),
+            "<trt:GetProfilesResponse>{main}{}</trt:GetProfilesResponse>",
             profile("Profile_2", "subStream", "H264", 320, 180, 15)
         ));
     }
@@ -243,6 +258,52 @@ async fn media(State(state): State<Arc<Shared>>, headers: HeaderMap, body: Strin
         ));
     }
     fault("ter:ActionNotSupported", "unsupported media action")
+}
+
+/// Media2, as the Hikvision DS-2CD2342WD-I answers it.
+async fn media2_service(
+    State(state): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !state.media2 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(r) = authorize(&state, &body) {
+        return r;
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if body.contains("GetProfiles") {
+        count(&state, "Media2 GetProfiles");
+        let encoding = if state.h265 { "H265" } else { "H264" };
+        return soap(&format!(
+            "<tr2:GetProfilesResponse>{}{}</tr2:GetProfilesResponse>",
+            profile2("Profile_1", "mainStream", encoding, 1280, 720, 10),
+            profile2("Profile_2", "subStream", "H264", 320, 180, 15)
+        ));
+    }
+    if body.contains("GetStreamUri") {
+        count(&state, "Media2 GetStreamUri");
+        let stream = if body.contains("Profile_2") {
+            "sub"
+        } else {
+            "main"
+        };
+        return soap(&format!(
+            "<tr2:GetStreamUriResponse><tr2:Uri>http://{host}/{stream}.ts</tr2:Uri></tr2:GetStreamUriResponse>"
+        ));
+    }
+    if body.contains("GetSnapshotUri") {
+        count(&state, "Media2 GetSnapshotUri");
+        return soap(&format!(
+            "<tr2:GetSnapshotUriResponse><tr2:Uri>http://{host}/snapshot.jpg</tr2:Uri></tr2:GetSnapshotUriResponse>"
+        ));
+    }
+    fault("ter:ActionNotSupported", "unsupported Media2 action")
 }
 
 async fn events(State(state): State<Arc<Shared>>, headers: HeaderMap, body: String) -> Response {
@@ -541,6 +602,13 @@ fn profile(token: &str, name: &str, encoding: &str, width: u32, height: u32, fps
     )
 }
 
+/// A Media2 profile: configurations under `Configurations`, the frame rate a decimal.
+fn profile2(token: &str, name: &str, encoding: &str, width: u32, height: u32, fps: u32) -> String {
+    format!(
+        "<tr2:Profiles token=\"{token}\" fixed=\"true\"><tr2:Name>{name}</tr2:Name><tr2:Configurations><tr2:VideoSource token=\"VideoSourceToken\"><tt:Name>VideoSourceConfig</tt:Name><tt:UseCount>2</tt:UseCount><tt:SourceToken>VideoSource_1</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"{width}\" height=\"{height}\"></tt:Bounds></tr2:VideoSource><tr2:VideoEncoder token=\"VE_{token}\" GovLength=\"10\" Profile=\"Main\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{encoding}</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:RateControl ConstantBitRate=\"false\"><tt:FrameRateLimit>{fps}.000000</tt:FrameRateLimit><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tr2:VideoEncoder></tr2:Configurations></tr2:Profiles>"
+    )
+}
+
 fn notification(topic: &str, operation: &str, item: &str, value: impl std::fmt::Display) -> String {
     format!(
         "<wsnt:NotificationMessage><wsnt:Topic Dialect=\"http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet\">{topic}</wsnt:Topic><wsnt:Message><tt:Message UtcTime=\"2026-12-30T11:40:10Z\" PropertyOperation=\"{operation}\"><tt:Source><tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"VideoSourceToken\"/><tt:SimpleItem Name=\"Rule\" Value=\"MyMotionDetectorRule\"/></tt:Source><tt:Data><tt:SimpleItem Name=\"{item}\" Value=\"{value}\"/></tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>"
@@ -569,7 +637,7 @@ fn fault(code: &str, reason: &str) -> Response {
 
 fn envelope(body: &str) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<env:Envelope xmlns:env=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tt=\"http://www.onvif.org/ver10/schema\" xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" xmlns:ter=\"http://www.onvif.org/ver10/error\" xmlns:tns1=\"http://www.onvif.org/ver10/topics\" xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsrf-rw=\"http://docs.oasis-open.org/wsrf/rw-2\"><env:Body>{body}</env:Body></env:Envelope>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<env:Envelope xmlns:env=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tt=\"http://www.onvif.org/ver10/schema\" xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" xmlns:tr2=\"http://www.onvif.org/ver20/media/wsdl\" xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" xmlns:ter=\"http://www.onvif.org/ver10/error\" xmlns:tns1=\"http://www.onvif.org/ver10/topics\" xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsrf-rw=\"http://docs.oasis-open.org/wsrf/rw-2\"><env:Body>{body}</env:Body></env:Envelope>"
     )
 }
 
