@@ -1,0 +1,88 @@
+//! The HomeKit accessory for a camera: its services and characteristics.
+
+use std::sync::Arc;
+
+use serde_json::Value;
+use tokio::sync::watch;
+
+use super::Sources;
+use crate::hap::accessory::{Characteristic, Database, Format, Perms, Service, Status};
+use crate::hap::types::{characteristic as ch, service as svc};
+
+/// Builds the camera's accessory database. Information the camera reports over ONVIF is read
+/// live, so it appears once discovery succeeds.
+pub fn database(name: &str, sources: &watch::Receiver<Option<Arc<Sources>>>) -> Arc<Database> {
+    let info = |pick: fn(&Sources) -> String, fallback: &'static str| {
+        let sources = sources.clone();
+        Characteristic::new("", Format::String, Perms::R).on_read(move |_| {
+            let value = sources
+                .borrow()
+                .as_ref()
+                .map(|s| pick(s))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| fallback.to_string());
+            async move { Ok::<Value, Status>(Value::String(value)) }
+        })
+    };
+    let with_kind = |mut c: Characteristic, kind| {
+        c.kind = kind;
+        c
+    };
+    Database::new(vec![
+        Service::new(svc::ACCESSORY_INFORMATION)
+            .with(
+                Characteristic::new(ch::IDENTIFY, Format::Bool, Perms::W)
+                    .on_write(|_, _| async { Ok(None) }),
+            )
+            .with(with_kind(
+                info(|s| s.info.manufacturer.clone(), "hksv-bridge"),
+                ch::MANUFACTURER,
+            ))
+            .with(with_kind(
+                info(|s| s.info.model.clone(), "ONVIF camera"),
+                ch::MODEL,
+            ))
+            .with(Characteristic::new(ch::NAME, Format::String, Perms::R).value(name))
+            .with(with_kind(
+                info(|s| s.info.serial.clone(), "unknown"),
+                ch::SERIAL_NUMBER,
+            ))
+            .with(with_kind(
+                info(|s| firmware(&s.info.firmware), env!("CARGO_PKG_VERSION")),
+                ch::FIRMWARE_REVISION,
+            )),
+        Service::new(svc::PROTOCOL_INFORMATION)
+            .with(Characteristic::new(ch::VERSION, Format::String, Perms::R).value("1.1.0")),
+    ])
+}
+
+/// HAP wants a firmware revision of the form `x[.y[.z]]`: `V5.5.82 build 190909` → `5.5.82`.
+fn firmware(reported: &str) -> String {
+    let start = reported
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(reported.len());
+    let version: String = reported[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let parts: Vec<&str> = version
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .take(3)
+        .collect();
+    parts.join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use super::*;
+
+    #[gtest]
+    fn reduces_firmware_to_a_version() {
+        expect_that!(firmware("V5.5.82 build 190909"), eq("5.5.82"));
+        expect_that!(firmware("2.800.0000000.24.R"), eq("2.800.0000000"));
+        expect_that!(firmware("unknown"), eq(""));
+    }
+}

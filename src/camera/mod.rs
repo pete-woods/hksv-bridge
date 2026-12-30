@@ -1,5 +1,7 @@
 //! One camera: finding its streams, and following its motion events.
 
+pub mod accessory;
+
 use std::sync::Arc;
 use std::time::Duration;
 

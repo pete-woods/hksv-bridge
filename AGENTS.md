@@ -80,8 +80,9 @@ the integration test (`env!("CARGO_BIN_EXE_hksv-bridge")`), against fakes:
   HTTP and a JPEG snapshot, and lets the test fire motion events.
 - `controller`: a HomeKit controller that pairs, verifies, reads and writes characteristics,
   receives events, sets up live streams and receives HKSV recordings over the data stream. It is
-  written independently of the bridge's HAP code (it uses the `srp` crate and its own TLV8 and
-  framing), so a bug cannot hide by being on both sides.
+  written independently of the bridge's HAP code (its own TLV8, pairing flows, framing and HTTP),
+  so a bug cannot hide by being on both sides. The exception is SRP, taken from `hap::srp`, which
+  is held to HAP's published test vectors (`src/hap/testdata/srp_vectors.txt`).
 - `runner`: starts the binary with a config written into a temporary directory, a scratch
   `HOME`/state directory, mDNS off, and a proxy that catches any request leaving loopback.
 

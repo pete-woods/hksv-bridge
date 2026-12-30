@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod client;
 pub mod config;
+pub mod hap;
 pub mod motion;
 pub mod onvif;
 pub mod random;
@@ -10,6 +11,7 @@ pub mod redact;
 pub mod xml;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context;
 use tokio_util::sync::CancellationToken;
@@ -26,31 +28,77 @@ pub async fn run(
         .with_context(|| format!("creating state directory {}", state_dir.display()))?;
     restrict(&state_dir)?;
 
+    let (code, setup_id) = hap::store::setup(&state_dir, config.homekit.setup_code.as_ref())
+        .context("loading the setup code")?;
+    tracing::info!(
+        setup_code = code.as_str(),
+        setup_uri = %hap::mdns::setup_uri(code.as_str(), &setup_id, hap::mdns::CATEGORY_CAMERA),
+        "add the cameras in the Home app with this setup code"
+    );
+    let mdns = if config.homekit.mdns {
+        Some(mdns_sd::ServiceDaemon::new().context("starting mDNS")?)
+    } else {
+        None
+    };
+
     let http = client::http::client();
     let mut cameras = Vec::new();
-    for (i, camera) in config.cameras.iter().enumerate() {
-        tracing::info!(
-            camera = %camera.id,
-            name = %camera.name,
-            port = config.port(i),
-            "camera configured"
-        );
-        cameras.push(camera::Camera::start(
-            camera.clone(),
-            http.clone(),
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, cfg) in config.cameras.iter().enumerate() {
+        let camera = camera::Camera::start(cfg.clone(), http.clone(), shutdown.clone());
+        let db = camera::accessory::database(&cfg.name, &camera.sources);
+        let mut store = hap::store::Store::open(&state_dir, &cfg.id)
+            .with_context(|| format!("loading pairing state for camera {}", cfg.id))?;
+        store.track_database(db.shape_hash())?;
+        let identity = Arc::new(hap::pairing::Identity::new(store, code.clone()));
+        let accessory =
+            hap::server::Accessory::new(cfg.name.clone(), cfg.id.clone(), identity, db, None);
+
+        let listener = tokio::net::TcpListener::bind((config.homekit.bind, config.port(i)))
+            .await
+            .with_context(|| {
+                format!(
+                    "listening on {}:{} for camera {}",
+                    config.homekit.bind,
+                    config.port(i),
+                    cfg.id
+                )
+            })?;
+        let port = listener.local_addr()?.port();
+        tracing::info!(camera = %cfg.id, name = %cfg.name, port, "camera configured");
+
+        tasks.spawn(hap::server::serve(
+            listener,
+            accessory.clone(),
             shutdown.clone(),
         ));
+        if let Some(daemon) = &mdns {
+            tasks.spawn(hap::mdns::advertise(
+                daemon.clone(),
+                accessory,
+                port,
+                setup_id.clone(),
+                shutdown.clone(),
+            ));
+        }
+        cameras.push(camera);
     }
     tracing::info!(cameras = config.cameras.len(), "ready");
 
     shutdown.cancelled().await;
     tracing::info!("shutting down");
-    let stopped = futures_join_all(cameras.into_iter().map(camera::Camera::stopped));
+    let stopped = async {
+        futures_join_all(cameras.into_iter().map(camera::Camera::stopped)).await;
+        while tasks.join_next().await.is_some() {}
+    };
     if tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
         .await
         .is_err()
     {
         tracing::warn!("cameras did not stop within 5s");
+    }
+    if let Some(daemon) = mdns {
+        let _ = daemon.shutdown();
     }
     Ok(())
 }

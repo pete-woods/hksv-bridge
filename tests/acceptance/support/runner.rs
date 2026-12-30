@@ -90,6 +90,33 @@ impl Bridge {
         self.config.state_dir()
     }
 
+    /// The HAP address of the first camera, once it is listening.
+    pub async fn hap_addr(&self) -> std::net::SocketAddr {
+        let line = self.wait_for_log("camera configured").await;
+        let port: u16 = line
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("port="))
+            .and_then(|p| p.parse().ok())
+            .expect("port in camera configured line");
+        std::net::SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// Stops the bridge and starts it again with the same config and state.
+    pub async fn restart(self) -> Bridge {
+        let Bridge {
+            config, mut child, ..
+        } = self;
+        if let Some(pid) = child.id() {
+            // SAFETY: as in `stop`.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        let path = config.dir.path().join("config.yml");
+        Bridge::spawn(config, &path)
+    }
+
     pub fn logs(&self) -> &Logs {
         &self.logs
     }
