@@ -1,3 +1,4 @@
+use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use googletest::prelude::*;
@@ -32,6 +33,25 @@ async fn pairs_and_describes_the_camera() -> Result<()> {
     let protocol = service(&doc, "A2").or_fail()?;
     expect_that!(value(protocol, "37"), some(eq(&json!("1.1.0"))));
     expect_that!(bridge.logs().all(), contains_substring("paired"));
+    bridge.stop().await;
+    Ok(())
+}
+
+/// Apple devices try the IPv6 addresses mDNS advertises before IPv4.
+#[gtest]
+#[tokio::test]
+async fn pairs_over_ipv6() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let port = bridge.hap_addr().await.port();
+    let controller = Controller::new("controller-1");
+    let paired = controller
+        .pair(SocketAddr::from((Ipv6Addr::LOCALHOST, port)), CODE)
+        .await
+        .or_fail()?;
+    let mut session = controller.connect(&paired).await.or_fail()?;
+    let doc = session.get_json("/accessories").await.or_fail()?;
+    expect_that!(doc["accessories"][0]["aid"], eq(&serde_json::json!(1)));
     bridge.stop().await;
     Ok(())
 }

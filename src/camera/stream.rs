@@ -385,7 +385,7 @@ pub struct Rtcp {
 impl Rtcp {
     /// Binds `address`; port 0 lets the kernel choose.
     pub async fn bind(address: SocketAddr) -> std::io::Result<(Arc<Self>, UdpSocket)> {
-        let socket = UdpSocket::bind(address).await?;
+        let socket = crate::net::udp_socket(address)?;
         let port = socket.local_addr()?.port();
         let rtcp = Arc::new(Self {
             port,

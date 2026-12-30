@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ pub struct Config {
 pub struct HomeKit {
     /// The pairing code, `DDD-DD-DDD`. Without one, a code is generated on first start.
     pub setup_code: Option<SetupCode>,
-    /// The address the accessories listen on.
+    /// The address the accessories listen on: `::`, the default, is every address, IPv6 and IPv4.
     pub bind: IpAddr,
     /// Camera `i` (from 0) listens on `base_port + i`, unless it sets `port`.
     pub base_port: u16,
@@ -59,9 +59,9 @@ impl Default for HomeKit {
     fn default() -> Self {
         Self {
             setup_code: None,
-            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            bind: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             base_port: 51830,
-            stream_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51900),
+            stream_address: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 51900),
             mdns: true,
         }
     }
@@ -371,7 +371,7 @@ mod tests {
         expect_that!(cam.onvif_url(), eq("http://10.0.0.2/onvif/device_service"));
         expect_that!(cfg.port(0), eq(51830));
         expect_that!(cfg.homekit.setup_code, none());
-        expect_that!(cfg.homekit.stream_address.to_string(), eq("0.0.0.0:51900"));
+        expect_that!(cfg.homekit.stream_address.to_string(), eq("[::]:51900"));
         Ok(())
     }
 

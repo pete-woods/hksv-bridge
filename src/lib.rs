@@ -6,6 +6,7 @@ pub mod config;
 pub mod hap;
 pub mod media;
 pub mod motion;
+pub mod net;
 pub mod onvif;
 pub mod random;
 pub mod redact;
@@ -78,16 +79,18 @@ pub async fn run(
             Some(resource),
         );
 
-        let listener = tokio::net::TcpListener::bind((config.homekit.bind, config.port(i)))
-            .await
-            .with_context(|| {
-                format!(
-                    "listening on {}:{} for camera {}",
-                    config.homekit.bind,
-                    config.port(i),
-                    cfg.id
-                )
-            })?;
+        let listener = net::tcp_listener(std::net::SocketAddr::new(
+            config.homekit.bind,
+            config.port(i),
+        ))
+        .with_context(|| {
+            format!(
+                "listening on {}:{} for camera {}",
+                config.homekit.bind,
+                config.port(i),
+                cfg.id
+            )
+        })?;
         let port = listener.local_addr()?.port();
         tracing::info!(camera = %cfg.id, name = %cfg.name, port, "camera configured");
 

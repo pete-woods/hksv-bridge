@@ -7,13 +7,14 @@
 homekit:
   # The code to enter in the Home app. Optional: one is generated on first start and logged.
   # setup_code: "031-45-154"
-  # The address the accessories listen on.
-  bind: 0.0.0.0
+  # The address the accessories listen on. "::" is every address, IPv6 and IPv4: Apple devices
+  # try IPv6 first, so listen on IPv4 alone only if the host has no IPv6.
+  bind: "::"
   # Camera i (from 0) listens on base_port + i, unless the camera sets port.
   base_port: 51830
   # Where streams listen, shared by all of them: UDP for live view's RTCP, and TCP for HomeKit
   # Secure Video. Open it in the firewall along with the cameras' ports and mDNS (UDP 5353).
-  stream_address: 0.0.0.0:51900
+  stream_address: "[::]:51900"
 
 ffmpeg:
   path: ffmpeg
