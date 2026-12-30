@@ -6,7 +6,6 @@ use std::process::{ExitStatus, Stdio};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, HwAccel};
 use crate::redact;
@@ -60,8 +59,7 @@ impl Level {
 /// A live stream to a HomeKit controller: H.264 over SRTP.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Live {
-    /// The camera stream to read, with its login.
-    pub input: String,
+    pub input: Input,
     pub width: u16,
     pub height: u16,
     pub fps: u8,
@@ -74,6 +72,16 @@ pub struct Live {
     /// The SRTP master key and salt, 16 and 14 bytes, concatenated.
     pub srtp_key: Vec<u8>,
     pub target: SocketAddr,
+}
+
+/// Where a live stream's video comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    /// A camera stream, with its login.
+    Camera(String),
+    /// Fragmented MP4 from the prebuffer on stdin, from a keyframe `skip` before now: decoded,
+    /// but only what follows sent, so the stream starts now and at once.
+    Prebuffer { skip: std::time::Duration },
 }
 
 /// A recording for HomeKit Secure Video: H.264 in fragmented MP4, read from fragmented MP4.
@@ -95,11 +103,23 @@ pub struct Recording {
 /// The ffmpeg arguments for `live`.
 pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
     use base64::Engine;
-    let mut a = quiet(true);
-    a.extend(input_flags(&live.input));
-    a.extend(["-fflags", "nobuffer", "-flags", "low_delay"].map(String::from));
-    a.extend(decode_flags(hwaccel));
-    a.extend(["-i".to_string(), live.input.clone()]);
+    let mut a = quiet(matches!(live.input, Input::Camera(_)));
+    match &live.input {
+        Input::Camera(url) => {
+            a.extend(input_flags(url));
+            a.extend(["-fflags", "nobuffer", "-flags", "low_delay"].map(String::from));
+            a.extend(decode_flags(hwaccel));
+            a.extend(["-i".to_string(), url.clone()]);
+        }
+        Input::Prebuffer { skip } => {
+            // `low_delay` stops the decoder's threads holding frames back, which would delay
+            // the first picture by as many frames as there are threads.
+            a.extend(["-flags", "low_delay"].map(String::from));
+            a.extend(decode_flags(hwaccel));
+            a.extend(["-f", "mp4", "-i", "pipe:0"].map(String::from));
+            a.extend(["-ss".to_string(), format!("{:.3}", skip.as_secs_f64())]);
+        }
+    }
     a.extend(["-map", "0:v:0", "-an", "-sn", "-dn"].map(String::from));
     a.extend(encode(
         hwaccel,
@@ -134,13 +154,14 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
 }
 
 /// The ffmpeg arguments for the prebuffer: the camera's video, untouched, as fragmented MP4 on
-/// stdout, a fragment at each of the camera's keyframes.
+/// stdout, a fragment for each frame.
 pub fn prebuffer_args(input: &str) -> Vec<String> {
     let mut a = quiet(true);
     a.extend(input_flags(input));
-    a.extend(["-i".to_string(), input.to_string()]);
+    // Cameras' RTSP leaves some timestamps out, which the MP4 muxer warns about.
+    a.extend(["-fflags", "+genpts", "-i", input].map(String::from));
     a.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy"].map(String::from));
-    a.extend(fragmented_mp4());
+    a.extend(fragmented_mp4("+frag_every_frame"));
     a
 }
 
@@ -188,7 +209,7 @@ pub fn recording_args(hwaccel: HwAccel, r: &Recording) -> Vec<String> {
             "-shortest".into(),
         ]);
     }
-    a.extend(fragmented_mp4());
+    a.extend(fragmented_mp4(""));
     a
 }
 
@@ -306,19 +327,18 @@ fn rate(level: Level, fps: u8, gop: u32, kbps: u32) -> Vec<String> {
     ]
 }
 
-fn fragmented_mp4() -> Vec<String> {
-    [
-        "-f",
-        "mp4",
-        "-movflags",
-        "frag_keyframe+empty_moov+default_base_moof",
+/// Fragmented MP4 on stdout, a fragment from each keyframe, with `more` movflags.
+fn fragmented_mp4(more: &str) -> Vec<String> {
+    vec![
+        "-f".into(),
+        "mp4".into(),
+        "-movflags".into(),
+        format!("frag_keyframe+empty_moov+default_base_moof{more}"),
         // Each fragment leaves as soon as it is complete.
-        "-flush_packets",
-        "1",
-        "pipe:1",
+        "-flush_packets".into(),
+        "1".into(),
+        "pipe:1".into(),
     ]
-    .map(String::from)
-    .to_vec()
 }
 
 /// A running ffmpeg, which dies when dropped.
@@ -403,26 +423,6 @@ pub struct Pipes {
     pub stdout: bool,
 }
 
-/// Runs ffmpeg with `args` until it exits or `cancel` fires, logging what it writes with every
-/// one of `secrets` masked. The process dies with the future.
-pub async fn run(
-    ffmpeg: &config::Ffmpeg,
-    args: &[String],
-    secrets: &[&str],
-    camera: &str,
-    job: &'static str,
-    cancel: &CancellationToken,
-) -> std::io::Result<Option<ExitStatus>> {
-    let mut process = Process::spawn(ffmpeg, args, Pipes::default(), secrets, camera, job)?;
-    tokio::select! {
-        () = cancel.cancelled() => {
-            process.kill().await;
-            Ok(None)
-        }
-        status = process.wait() => status.map(Some),
-    }
-}
-
 async fn next_line(lines: &mut Option<tokio::io::Lines<BufReader<ChildStderr>>>) -> Option<String> {
     match lines {
         Some(l) => l.next_line().await.ok().flatten(),
@@ -438,7 +438,7 @@ mod tests {
 
     fn live() -> Live {
         Live {
-            input: "rtsp://u:p@10.0.0.2/Streaming/Channels/102".into(),
+            input: Input::Camera("rtsp://u:p@10.0.0.2/Streaming/Channels/102".into()),
             width: 1280,
             height: 720,
             fps: 15,
@@ -470,6 +470,25 @@ mod tests {
         expect_that!(
             args.last().map(String::as_str),
             some(eq("srtp://10.0.0.9:52000?rtcpport=52000&pkt_size=1378"))
+        );
+    }
+
+    #[gtest]
+    fn starts_a_live_stream_from_the_prebuffer() {
+        let live = Live {
+            input: Input::Prebuffer {
+                skip: std::time::Duration::from_millis(600),
+            },
+            ..live()
+        };
+        let args = live_args(HwAccel::None, &live);
+        expect_that!(after(&args, "-i"), some(eq("pipe:0")));
+        expect_that!(after(&args, "-ss"), some(eq("0.600")));
+        expect_that!(after(&args, "-flags"), some(eq("low_delay")));
+        expect_that!(
+            args.iter().any(|a| a == "-nostdin"),
+            eq(false),
+            "stdin is the input"
         );
     }
 
@@ -526,7 +545,13 @@ mod tests {
         let args = prebuffer_args("rtsp://u:p@10.0.0.2/Streaming/Channels/101");
         expect_that!(after(&args, "-rtsp_transport"), some(eq("tcp")));
         expect_that!(after(&args, "-c:v"), some(eq("copy")));
-        expect_that!(after(&args, "-f"), some(eq("mp4")));
+        expect_that!(after(&args, "-fflags"), some(eq("+genpts")));
+        expect_that!(
+            after(&args, "-movflags"),
+            some(eq(
+                "frag_keyframe+empty_moov+default_base_moof+frag_every_frame"
+            ))
+        );
     }
 
     #[gtest]

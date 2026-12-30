@@ -1,29 +1,27 @@
 //! HomeKit Secure Video: Camera Recording Management, and the recordings a home hub reads over
 //! the HomeKit Data Stream.
 //!
-//! While recording is on, a prebuffer ffmpeg copies the camera's main stream, untouched, into
-//! fragmented MP4, a fragment per camera keyframe, and the last few seconds of it are kept. When
-//! the hub opens a recording (after motion), a second ffmpeg encodes the prebuffer and what
-//! follows it to the configuration the hub chose, and its fragments go to the hub as they come.
+//! While recording is on, the camera's [`Prebuffer`] keeps its last few seconds. When the hub
+//! opens a recording (after motion), an ffmpeg encodes the prebuffer and what follows it to the
+//! configuration the hub chose, and its fragments go to the hub as they come.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::ChildStdin;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::Sources;
+use super::prebuffer::{self, Feed, Prebuffer};
 use crate::config;
 use crate::hap::accessory::Database;
 use crate::hap::tlv8::{Items, Writer};
@@ -113,11 +111,11 @@ impl Settings {
     }
 
     /// Whether the hub wants recordings, and has said how.
-    fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         self.active == 1 && self.camera_active == 1 && self.chosen().is_some()
     }
 
-    fn chosen(&self) -> Option<Selected> {
+    pub fn chosen(&self) -> Option<Selected> {
         B64.decode(&self.selected)
             .ok()
             .and_then(|b| Selected::parse(&b))
@@ -257,30 +255,6 @@ impl Iids {
     }
 }
 
-type Fragment = Arc<Vec<u8>>;
-
-/// The last few seconds of the camera's video.
-struct Prebuffer {
-    init: Option<Fragment>,
-    /// Fragments with when each was complete.
-    fragments: VecDeque<(Instant, Fragment)>,
-    /// New fragments, for recordings in progress. Replaced when the prebuffer restarts, which
-    /// ends them: what follows needs a new init.
-    live: broadcast::Sender<Fragment>,
-    full: bool,
-}
-
-impl Prebuffer {
-    fn new() -> Self {
-        Self {
-            init: None,
-            fragments: VecDeque::new(),
-            live: broadcast::channel(16).0,
-            full: false,
-        }
-    }
-}
-
 /// One camera's recordings.
 pub struct Recorder {
     camera: config::Camera,
@@ -290,42 +264,43 @@ pub struct Recorder {
     iids: Iids,
     settings: watch::Sender<Settings>,
     path: PathBuf,
-    prebuffer: Mutex<Prebuffer>,
+    prebuffer: Arc<Prebuffer>,
     recording: AtomicBool,
     tasks: TaskTracker,
     shutdown: CancellationToken,
 }
 
 impl Recorder {
-    /// Starts following the hub's settings, keeping the prebuffer while recording is on, and
-    /// serving the data stream `connections`. Settings are kept in `path`.
+    /// Starts following the hub's settings into `settings`, kept in `path`, and serving the
+    /// data stream `connections` with recordings from `prebuffer`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         camera: config::Camera,
         ffmpeg: config::Ffmpeg,
         sources: watch::Receiver<Option<Arc<Sources>>>,
         db: Arc<Database>,
+        settings: watch::Sender<Settings>,
         path: PathBuf,
+        prebuffer: Arc<Prebuffer>,
         connections: mpsc::Receiver<Connection>,
         shutdown: CancellationToken,
     ) -> Option<Arc<Self>> {
         let iids = Iids::find(&db)?;
-        let settings = iids.settings(&db);
+        settings.send_replace(iids.settings(&db));
         let recorder = Arc::new(Self {
             camera,
             ffmpeg,
             sources,
             db,
             iids,
-            settings: watch::channel(settings).0,
+            settings,
             path,
-            prebuffer: Mutex::new(Prebuffer::new()),
+            prebuffer,
             recording: AtomicBool::new(false),
             tasks: TaskTracker::new(),
             shutdown,
         });
         recorder.tasks.spawn(recorder.clone().follow_settings());
-        recorder.tasks.spawn(recorder.clone().keep_prebuffer());
         recorder.tasks.spawn(recorder.clone().accept(connections));
         Some(recorder)
     }
@@ -365,118 +340,6 @@ impl Recorder {
                 tracing::warn!(camera = %self.camera.id, error = %e, "could not save the recording settings");
             }
             self.settings.send_replace(settings);
-        }
-    }
-
-    /// Runs the prebuffer while recording is on.
-    async fn keep_prebuffer(self: Arc<Self>) {
-        let mut settings = self.settings.subscribe();
-        let mut sources = self.sources.clone();
-        let mut backoff = Duration::from_secs(1);
-        loop {
-            let ready = async {
-                let _ = settings.wait_for(Settings::enabled).await;
-                sources
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|s| s.clone())
-            };
-            let found = tokio::select! {
-                () = self.shutdown.cancelled() => return,
-                s = ready => s,
-            };
-            let Some(found) = found else { return };
-            let ran_for = Instant::now();
-            tokio::select! {
-                () = self.shutdown.cancelled() => {}
-                _ = settings.wait_for(|s| !s.enabled()) => {
-                    tracing::info!(camera = %self.camera.id, "recording off: prebuffer stopped");
-                }
-                r = self.prebuffer(&found) => match r {
-                    Ok(()) => tracing::warn!(camera = %self.camera.id, "prebuffer stream ended"),
-                    Err(e) => tracing::warn!(camera = %self.camera.id, error = %e, "prebuffer failed"),
-                },
-            }
-            *self.lock() = Prebuffer::new();
-            if ran_for.elapsed() > Duration::from_secs(30) {
-                backoff = Duration::from_secs(1);
-            }
-            tokio::select! {
-                () = self.shutdown.cancelled() => return,
-                () = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-        }
-    }
-
-    /// Copies the camera's main stream into the prebuffer until it ends.
-    async fn prebuffer(&self, sources: &Sources) -> Result<(), Error> {
-        let args = ffmpeg::prebuffer_args(&sources.main.url);
-        let secrets = [self.camera.password.expose()];
-        let pipes = Pipes {
-            stdin: false,
-            stdout: true,
-        };
-        let mut process = Process::spawn(
-            &self.ffmpeg,
-            &args,
-            pipes,
-            &secrets,
-            &self.camera.id,
-            "prebuffer",
-        )?;
-        let mut stdout = process.stdout().ok_or(Error::Pipe)?;
-        tracing::info!(camera = %self.camera.id, "prebuffering");
-        let mut splitter = Splitter::default();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = tokio::select! {
-                r = stdout.read(&mut buf) => r?,
-                status = process.wait() => {
-                    tracing::debug!(camera = %self.camera.id, status = ?status, "prebuffer ffmpeg exited");
-                    return Ok(());
-                }
-            };
-            if n == 0 {
-                return Ok(());
-            }
-            for segment in splitter.push(&buf[..n])? {
-                self.keep(segment);
-            }
-        }
-    }
-
-    fn keep(&self, segment: Segment) {
-        let keep_for = self
-            .settings
-            .borrow()
-            .chosen()
-            .map_or(PREBUFFER, |s| s.prebuffer.max(PREBUFFER));
-        let mut p = self.lock();
-        match segment {
-            Segment::Init(init) => {
-                *p = Prebuffer::new();
-                p.init = Some(Arc::new(init));
-            }
-            Segment::Fragment(fragment) => {
-                if p.init.is_none() {
-                    return;
-                }
-                let now = Instant::now();
-                let fragment = Arc::new(fragment);
-                p.fragments.push_back((now, fragment.clone()));
-                // A fragment ends when the next starts: drop the first while the second starts
-                // early enough.
-                while p.fragments.len() > 1 && p.fragments[0].0 + keep_for <= now {
-                    p.fragments.pop_front();
-                    if !p.full {
-                        p.full = true;
-                        tracing::info!(camera = %self.camera.id, seconds = keep_for.as_secs(), "prebuffer full");
-                    }
-                }
-                let _ = p.live.send(fragment);
-            }
         }
     }
 
@@ -544,10 +407,10 @@ impl Recorder {
             tracing::info!(camera = %self.camera.id, "recording refused: recording is off");
             return refuse(conn, msg, reason::NOT_ALLOWED).await;
         };
-        if self.lock().init.is_none() {
+        let Some(feed) = self.prebuffer.recording() else {
             tracing::warn!(camera = %self.camera.id, "recording refused: no video yet");
             return refuse(conn, msg, reason::UNEXPECTED_FAILURE).await;
-        }
+        };
         if self.recording.swap(true, Ordering::AcqRel) {
             return refuse(conn, msg, reason::BUSY).await;
         }
@@ -563,7 +426,7 @@ impl Recorder {
         tracing::info!(camera = %self.camera.id, stream_id, reason, width = selected.width, height = selected.height, kbps = selected.bitrate_kbps, "recording started");
         let started = Instant::now();
         let ended = self
-            .record(conn, stream_id, &selected, settings.audio == 1)
+            .record(conn, stream_id, &selected, settings.audio == 1, feed)
             .await;
         match &ended {
             Ok(how) => {
@@ -583,13 +446,8 @@ impl Recorder {
         stream_id: i64,
         selected: &Selected,
         audio: bool,
+        feed: Feed,
     ) -> Result<&'static str, Error> {
-        let (init, backlog, live) = {
-            let p = self.lock();
-            let init = p.init.clone().ok_or(Error::Pipe)?;
-            let backlog: Vec<Fragment> = p.fragments.iter().map(|(_, f)| f.clone()).collect();
-            (init, backlog, p.live.subscribe())
-        };
         let source_fps = self
             .sources
             .borrow()
@@ -624,7 +482,7 @@ impl Recorder {
         let mut stdout = process.stdout().ok_or(Error::Pipe)?;
 
         let stop = CancellationToken::new();
-        let mut feeding = std::pin::pin!(feed(stdin, init, backlog, live, stop.clone()));
+        let mut feeding = std::pin::pin!(prebuffer::feed(stdin, feed, stop.clone()));
         let mut fed = false;
         let deadline = tokio::time::sleep(MAX_RECORDING);
         let mut deadline = std::pin::pin!(deadline);
@@ -691,10 +549,6 @@ impl Recorder {
             }
         }
     }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Prebuffer> {
-        self.prebuffer.lock().unwrap_or_else(|e| e.into_inner())
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -754,32 +608,6 @@ impl Sender {
         }
         self.sequence += 1;
         Ok(())
-    }
-}
-
-/// Writes the prebuffer, then each new fragment, to the recording's ffmpeg, until the camera's
-/// video stops or `stop`. Closing stdin then tells ffmpeg to finish.
-async fn feed(
-    mut stdin: ChildStdin,
-    init: Fragment,
-    backlog: Vec<Fragment>,
-    mut live: broadcast::Receiver<Fragment>,
-    stop: CancellationToken,
-) {
-    let write = async {
-        stdin.write_all(&init).await?;
-        for f in &backlog {
-            stdin.write_all(f).await?;
-        }
-        // A recording that falls behind the camera, or outlives its prebuffer, ends.
-        while let Ok(f) = live.recv().await {
-            stdin.write_all(&f).await?;
-        }
-        std::io::Result::Ok(())
-    };
-    tokio::select! {
-        () = stop.cancelled() => {}
-        _ = write => {}
     }
 }
 

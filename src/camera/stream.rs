@@ -17,10 +17,12 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::Sources;
+use super::prebuffer::{self, Feed, Prebuffer};
+use super::recording::Settings;
 use crate::config;
 use crate::hap::accessory::{Context, Status};
 use crate::hap::tlv8::{Items, Writer};
-use crate::media::ffmpeg::{self, Level, Live, Profile};
+use crate::media::ffmpeg::{self, Input, Level, Live, Pipes, Process, Profile};
 
 /// How many controllers can watch at once.
 pub const MAX_STREAMS: usize = 2;
@@ -50,6 +52,10 @@ pub struct Streaming {
     ffmpeg: config::Ffmpeg,
     rtcp: Arc<Rtcp>,
     sources: watch::Receiver<Option<Arc<Sources>>>,
+    /// While recording is on: the camera's last few seconds, for an instant start.
+    prebuffer: Option<Arc<Prebuffer>>,
+    /// Whether the camera is on in Home.
+    settings: watch::Receiver<Settings>,
     state: Mutex<State>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
@@ -95,17 +101,54 @@ impl Streaming {
         ffmpeg: config::Ffmpeg,
         rtcp: Arc<Rtcp>,
         sources: watch::Receiver<Option<Arc<Sources>>>,
+        prebuffer: Option<Arc<Prebuffer>>,
+        settings: watch::Receiver<Settings>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let streaming = Arc::new(Self {
             camera,
             ffmpeg,
             rtcp,
             sources,
+            prebuffer,
+            settings,
             state: Mutex::new(State::default()),
             tasks: TaskTracker::new(),
             shutdown,
-        })
+        });
+        streaming
+            .tasks
+            .spawn(streaming.clone().follow_camera_active());
+        streaming
+    }
+
+    /// Ends every stream when the camera is turned off in Home.
+    async fn follow_camera_active(self: Arc<Self>) {
+        let mut settings = self.settings.clone();
+        loop {
+            tokio::select! {
+                () = self.shutdown.cancelled() => return,
+                r = settings.wait_for(|s| s.camera_active == 0) => if r.is_err() { return },
+            }
+            let ended = self
+                .lock()
+                .sessions
+                .values_mut()
+                .filter_map(|s| s.running.take())
+                .map(|running| running.cancel())
+                .count();
+            if ended > 0 {
+                tracing::info!(camera = %self.camera.id, streams = ended, "camera turned off: live streams ended");
+            }
+            tokio::select! {
+                () = self.shutdown.cancelled() => return,
+                r = settings.wait_for(|s| s.camera_active != 0) => if r.is_err() { return },
+            }
+        }
+    }
+
+    fn camera_on(&self) -> bool {
+        self.settings.borrow().camera_active != 0
     }
 
     /// Waits for every stream to end, once shutdown has begun.
@@ -114,7 +157,8 @@ impl Streaming {
         self.tasks.wait().await;
     }
 
-    /// StreamingStatus: available, or in use when every stream is taken.
+    /// StreamingStatus: available, in use when every stream is taken, or unavailable while the
+    /// camera is off.
     pub fn status(&self) -> Value {
         let running = self
             .lock()
@@ -122,7 +166,11 @@ impl Streaming {
             .values()
             .filter(|s| s.running.is_some())
             .count();
-        let status = u8::from(running >= MAX_STREAMS);
+        let status = if !self.camera_on() {
+            2
+        } else {
+            u8::from(running >= MAX_STREAMS)
+        };
         b64(Writer::new().u8(1, status).finish())
     }
 
@@ -270,17 +318,35 @@ impl Streaming {
     }
 
     fn start(self: &Arc<Self>, id: [u8; 16], video: Video) -> Result<Option<Value>, Status> {
+        if !self.camera_on() {
+            tracing::info!(camera = %self.camera.id, "cannot stream: the camera is off in Home");
+            return Err(Status::InsufficientPrivileges);
+        }
         let Some(sources) = self.sources.borrow().clone() else {
             tracing::warn!(camera = %self.camera.id, "cannot stream: the camera's streams are not known yet");
             return Err(Status::Communication);
         };
-        let (name, stream) = match &sources.sub {
-            Some(sub)
+        let feed = self.prebuffer.as_ref().and_then(|p| p.live());
+        let (name, stream, input) = match (&feed, &sources.sub) {
+            // The prebuffer's newest keyframe starts the stream at once; the frames since it
+            // are decoded but not sent, so the stream is not behind.
+            (Some(feed), _) => (
+                "prebuffer",
+                &sources.main,
+                Input::Prebuffer {
+                    skip: feed.age.saturating_sub(Duration::from_millis(100)),
+                },
+            ),
+            (None, Some(sub))
                 if sub.width >= u32::from(video.width) && sub.height >= u32::from(video.height) =>
             {
-                ("sub", sub)
+                ("sub", sub, Input::Camera(sub.url.clone()))
             }
-            _ => ("main", &sources.main),
+            _ => (
+                "main",
+                &sources.main,
+                Input::Camera(sources.main.url.clone()),
+            ),
         };
         let fps = stream.fps.map_or(video.fps, |f| {
             video.fps.min(u8::try_from(f).unwrap_or(u8::MAX))
@@ -292,7 +358,7 @@ impl Streaming {
             earlier.cancel();
         }
         let live = Live {
-            input: stream.url.clone(),
+            input,
             width: video.width,
             height: video.height,
             fps,
@@ -324,8 +390,10 @@ impl Streaming {
             "live stream started"
         );
         let this = self.clone();
-        self.tasks
-            .spawn(async move { this.stream(id, generation, live, controller, cancel).await });
+        self.tasks.spawn(async move {
+            this.stream(id, generation, live, feed, controller, cancel)
+                .await
+        });
         Ok(None)
     }
 
@@ -335,20 +403,46 @@ impl Streaming {
         id: [u8; 16],
         generation: u64,
         live: Live,
+        feed: Option<Feed>,
         controller: IpAddr,
         cancel: CancellationToken,
     ) {
         let args = ffmpeg::live_args(self.ffmpeg.hwaccel, &live);
         let key = B64.encode(&live.srtp_key);
         let secrets = [self.camera.password.expose(), key.as_str()];
-        let ffmpeg = ffmpeg::run(
-            &self.ffmpeg,
-            &args,
-            &secrets,
-            &self.camera.id,
-            "live",
-            &cancel,
-        );
+        let ffmpeg = async {
+            let pipes = Pipes {
+                stdin: feed.is_some(),
+                stdout: false,
+            };
+            let mut process = Process::spawn(
+                &self.ffmpeg,
+                &args,
+                pipes,
+                &secrets,
+                &self.camera.id,
+                "live",
+            )?;
+            let stdin = process.stdin();
+            let mut feeding = std::pin::pin!(async {
+                match (feed, stdin) {
+                    (Some(feed), Some(stdin)) => prebuffer::feed(stdin, feed, cancel.clone()).await,
+                    _ => std::future::pending().await,
+                }
+            });
+            // When the prebuffer stops, stdin closes and ffmpeg finishes.
+            let mut fed = false;
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        process.kill().await;
+                        return std::io::Result::Ok(None);
+                    }
+                    status = process.wait() => return status.map(Some),
+                    () = &mut feeding, if !fed => fed = true,
+                }
+            }
+        };
         let camera = self.camera.id.as_str();
         let session = hex(&id);
         tokio::select! {

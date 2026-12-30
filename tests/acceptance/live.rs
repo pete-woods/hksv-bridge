@@ -10,6 +10,7 @@ use tokio::net::UdpSocket;
 use crate::support::accessories::{iid, service, value};
 use crate::support::controller::{self, Controller, Session, tlv};
 use crate::support::fake_camera::{FakeCamera, PASSWORD};
+use crate::support::hub;
 use crate::support::runner::{Bridge, Config};
 use crate::support::srtp;
 
@@ -225,6 +226,126 @@ async fn stops_streams_on_shutdown() -> Result<()> {
         quiet(&rtp, Duration::from_secs(2), Duration::from_secs(10)).await,
         "no video arrives after the bridge stops"
     );
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn starts_live_view_from_the_prebuffer() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    hub::turn_on(&mut session, &doc, 1280, 720)
+        .await
+        .or_fail()?;
+    bridge.wait_for_log("prebuffer full").await;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+
+    select(&mut session, &doc, 1, Some((320, 180)), 2)
+        .await
+        .or_fail()?;
+    let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+
+    expect_that!(seen.nal_types, superset_of([NAL_SPS, NAL_PPS, NAL_IDR]));
+    expect_that!(
+        seen.sps.get(3),
+        some(eq(&40)),
+        "SPS level_idc is 4.0, as asked"
+    );
+    expect_that!(
+        bridge.wait_for_log("live stream started").await,
+        contains_substring("source=\"prebuffer\"")
+    );
+    expect_that!(
+        camera.calls("main.ts"),
+        eq(1),
+        "the prebuffer's connection to the camera serves live view too"
+    );
+    expect_that!(camera.calls("sub.ts"), eq(0));
+
+    select(&mut session, &doc, 0, None, 0).await.or_fail()?;
+    expect_true!(
+        quiet(&rtp, Duration::from_secs(2), Duration::from_secs(10)).await,
+        "no video arrives after the stream ends"
+    );
+    expect_that!(camera.viewers(), eq(1), "the prebuffer goes on");
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn stops_streaming_while_the_camera_is_off() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+    select(&mut session, &doc, 1, Some((320, 180)), 0)
+        .await
+        .or_fail()?;
+    receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+
+    hub::camera_active(&mut session, &doc, false)
+        .await
+        .or_fail()?;
+
+    expect_true!(
+        camera.wait_for_viewers(0, Duration::from_secs(10)).await,
+        "turning the camera off ends its stream"
+    );
+    let status_iid = iid(&doc, STREAM_MANAGEMENT, STREAMING_STATUS).or_fail()?;
+    let read = session
+        .get_json(&format!("/characteristics?id=1.{status_iid}"))
+        .await
+        .or_fail()?;
+    let status = tlv_value(Some(&read["characteristics"][0]["value"])).or_fail()?;
+    expect_that!(
+        controller::get(&status, 1),
+        some(eq(&vec![2u8])),
+        "unavailable"
+    );
+    expect_that!(
+        select(&mut session, &doc, 1, Some((320, 180)), 0).await,
+        err(anything()),
+        "a new stream is refused"
+    );
+    let snapshot = session
+        .request(
+            "POST",
+            "/resource",
+            "application/hap+json",
+            br#"{"aid":1,"resource-type":"image","image-width":640,"image-height":360}"#,
+        )
+        .await
+        .or_fail()?;
+    expect_that!(snapshot.status, not(eq(200)), "snapshots are refused");
+
+    hub::camera_active(&mut session, &doc, true)
+        .await
+        .or_fail()?;
+    // A new socket: the first stream's packets still wait in the old one.
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+    select(&mut session, &doc, 1, Some((320, 180)), 0)
+        .await
+        .or_fail()?;
+    expect_that!(
+        receive_video(&rtp, ssrc, Duration::from_secs(20))
+            .await
+            .map(|seen| seen.nal_types),
+        ok(anything()),
+        "streams again once the camera is back on"
+    );
+    bridge.stop().await;
     Ok(())
 }
 

@@ -58,6 +58,7 @@ pub async fn run(
     let mut cameras = Vec::new();
     let mut streams = Vec::new();
     let mut recorders = Vec::new();
+    let mut prebuffers = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(rtcp.clone().listen(rtcp_socket, shutdown.clone()));
     tasks.spawn(
@@ -67,38 +68,63 @@ pub async fn run(
     );
     for (i, cfg) in config.cameras.iter().enumerate() {
         let camera = camera::Camera::start(cfg.clone(), http.clone(), shutdown.clone());
+        let recording_path = state_dir.join(format!("{}-recording.json", cfg.id));
+        let settings = camera::recording::Settings::load(&recording_path);
+        let (settings_tx, settings_rx) = tokio::sync::watch::channel(settings.clone());
+        // Recording needs the camera's motion events.
+        let prebuffer = (cfg.events != config::Events::None).then(|| {
+            camera::prebuffer::Prebuffer::start(
+                cfg.clone(),
+                config.ffmpeg.clone(),
+                camera.sources.clone(),
+                settings_rx.clone(),
+                shutdown.clone(),
+            )
+        });
         let streaming = camera::stream::Streaming::new(
             cfg.clone(),
             config.ffmpeg.clone(),
             rtcp.clone(),
             camera.sources.clone(),
+            prebuffer.clone(),
+            settings_rx.clone(),
             shutdown.clone(),
         );
-        let recording_path = state_dir.join(format!("{}-recording.json", cfg.id));
         let (connections, connected) = tokio::sync::mpsc::channel(4);
         let recording = camera::accessory::Recording {
-            settings: camera::recording::Settings::load(&recording_path),
+            settings,
             data_stream: data_stream.clone(),
             connections,
         };
         let db = camera::accessory::database(&camera, &streaming, Some(recording));
-        recorders.extend(camera::recording::Recorder::start(
-            cfg.clone(),
-            config.ffmpeg.clone(),
-            camera.sources.clone(),
-            db.clone(),
-            recording_path,
-            connected,
-            shutdown.clone(),
-        ));
+        if let Some(prebuffer) = &prebuffer {
+            recorders.extend(camera::recording::Recorder::start(
+                cfg.clone(),
+                config.ffmpeg.clone(),
+                camera.sources.clone(),
+                db.clone(),
+                settings_tx,
+                recording_path,
+                prebuffer.clone(),
+                connected,
+                shutdown.clone(),
+            ));
+        }
+        prebuffers.extend(prebuffer);
         let mut store = hap::store::Store::open(&state_dir, &cfg.id)
             .with_context(|| format!("loading pairing state for camera {}", cfg.id))?;
         store.track_database(db.shape_hash())?;
         let identity = Arc::new(hap::pairing::Identity::new(store, code.clone()));
         let snapshots = camera::snapshot::Snapshots::new(cfg, http.clone(), camera.sources.clone());
-        let resource: hap::server::ResourceFn = Arc::new(move |_request| {
+        let resource: hap::server::ResourceFn = Arc::new(move |request| {
             let snapshots = snapshots.clone();
-            Box::pin(async move { snapshots.get().await.map(|jpeg| jpeg.to_vec()) })
+            let allowed = camera::snapshot::allowed(&settings_rx.borrow(), &request);
+            Box::pin(async move {
+                if !allowed {
+                    return None;
+                }
+                snapshots.get().await.map(|jpeg| jpeg.to_vec())
+            })
         });
         let accessory = hap::server::Accessory::new(
             cfg.name.clone(),
@@ -161,6 +187,12 @@ pub async fn run(
             recorders
                 .into_iter()
                 .map(|r| async move { r.stopped().await }),
+        )
+        .await;
+        futures_join_all(
+            prebuffers
+                .into_iter()
+                .map(|p| async move { p.stopped().await }),
         )
         .await;
         while tasks.join_next().await.is_some() {}

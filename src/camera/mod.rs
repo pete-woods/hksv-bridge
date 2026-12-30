@@ -1,6 +1,7 @@
 //! One camera: finding its streams, and following its motion events.
 
 pub mod accessory;
+pub mod prebuffer;
 pub mod recording;
 pub mod snapshot;
 pub mod stream;

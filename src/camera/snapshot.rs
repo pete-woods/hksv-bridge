@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::Sources;
+use super::recording::Settings;
 use crate::client::http::{self, Login};
 use crate::config;
 use crate::redact;
@@ -79,5 +80,51 @@ impl Snapshots {
                 None
             }
         }
+    }
+}
+
+/// Whether a `/resource` request may have a snapshot: not while the camera is off in Home, and
+/// not for a periodic or event snapshot (`reason` 0 or 1) while Home has those turned off.
+pub fn allowed(settings: &Settings, request: &serde_json::Value) -> bool {
+    if settings.camera_active == 0 {
+        return false;
+    }
+    match request.get("reason").and_then(serde_json::Value::as_u64) {
+        Some(0) => settings.periodic_snapshots != 0,
+        Some(1) => settings.event_snapshots != 0,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use super::*;
+
+    #[gtest]
+    fn refuses_snapshots_home_turned_off() {
+        let on = Settings::default();
+        let periodic = serde_json::json!({"resource-type": "image", "reason": 0});
+        let event = serde_json::json!({"resource-type": "image", "reason": 1});
+        let asked = serde_json::json!({"resource-type": "image"});
+        expect_true!(allowed(&on, &periodic));
+        expect_true!(allowed(&on, &asked));
+        let off = Settings {
+            camera_active: 0,
+            ..on.clone()
+        };
+        expect_false!(allowed(&off, &asked), "camera off");
+        let no_periodic = Settings {
+            periodic_snapshots: 0,
+            ..on.clone()
+        };
+        expect_false!(allowed(&no_periodic, &periodic));
+        expect_true!(allowed(&no_periodic, &event));
+        let no_event = Settings {
+            event_snapshots: 0,
+            ..on
+        };
+        expect_false!(allowed(&no_event, &event));
     }
 }

@@ -46,6 +46,33 @@ impl Splitter {
     }
 }
 
+/// Whether an H.264 fragment holds an IDR picture, which starts a sequence a decoder can begin
+/// at. `mdat` holds NAL units, each after its four-byte length, as ffmpeg writes them.
+pub fn is_keyframe(fragment: &[u8]) -> bool {
+    let mut at = 0;
+    while let Ok(Some((kind, size))) = box_at(&fragment[at..]) {
+        let Some(b) = fragment.get(at..at + size) else {
+            return false;
+        };
+        if &kind == b"mdat" {
+            let mut nals = &b[8..];
+            while let [a, b, c, d, rest @ ..] = nals {
+                let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+                let Some(unit) = rest.get(..len) else {
+                    return false;
+                };
+                if unit.first().is_some_and(|h| h & 0x1f == 5) {
+                    return true;
+                }
+                nals = &rest[len..];
+            }
+            return false;
+        }
+        at += size;
+    }
+    false
+}
+
 /// The type and size of the box at the start of `b`, once its header has arrived.
 fn box_at(b: &[u8]) -> Result<Option<([u8; 4], usize)>, Error> {
     let Some(header) = b.get(..8) else {
@@ -110,6 +137,23 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[gtest]
+    fn finds_keyframes() {
+        let nal = |kind: u8| {
+            let mut n = 3u32.to_be_bytes().to_vec();
+            n.extend([kind, 0xaa, 0xbb]);
+            n
+        };
+        let fragment = |nals: &[u8]| {
+            let mdat: Vec<u8> = nals.iter().flat_map(|k| nal(*k)).collect();
+            [mp4_box(b"moof", &[0; 16]), mp4_box(b"mdat", &mdat)].concat()
+        };
+        // An access unit delimiter and SEI, then the IDR slice.
+        expect_true!(is_keyframe(&fragment(&[0x09, 0x06, 0x65])));
+        expect_false!(is_keyframe(&fragment(&[0x09, 0x41])), "a P slice");
+        expect_false!(is_keyframe(&[0, 0, 0, 9]), "truncated");
     }
 
     #[gtest]

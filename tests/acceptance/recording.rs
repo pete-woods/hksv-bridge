@@ -10,6 +10,7 @@ use crate::support::accessories::{iid, service, value};
 use crate::support::controller::{self, Controller, Session, tlv};
 use crate::support::data_stream::{DataStream, V};
 use crate::support::fake_camera::{FakeCamera, PASSWORD};
+use crate::support::hub::{selected, turn_on};
 use crate::support::runner::{Bridge, Config};
 
 const CODE: &str = "031-45-154";
@@ -300,27 +301,6 @@ async fn connect(bridge: &Bridge) -> anyhow::Result<(Value, Session)> {
     Ok((doc, session))
 }
 
-/// Turns recording on, as a hub does: chooses a configuration, then sets Active.
-async fn turn_on(
-    session: &mut Session,
-    doc: &Value,
-    width: u16,
-    height: u16,
-) -> anyhow::Result<()> {
-    let selected_iid = iid(doc, RECORDING_MANAGEMENT, SELECTED).ok_or(anyhow::anyhow!("no 209"))?;
-    let active = iid(doc, RECORDING_MANAGEMENT, ACTIVE).ok_or(anyhow::anyhow!("no Active"))?;
-    let resp = session
-        .put(json!([
-            {"aid": 1, "iid": selected_iid, "value": B64.encode(selected(width, height))},
-            {"aid": 1, "iid": active, "value": 1},
-        ]))
-        .await?;
-    if resp.status != 204 {
-        anyhow::bail!("turning recording on: HTTP {}", resp.status);
-    }
-    Ok(())
-}
-
 /// Sets up a data stream and connects to it.
 async fn open_data_stream(session: &mut Session, doc: &Value) -> anyhow::Result<DataStream> {
     let setup = iid(doc, DATA_STREAM, SETUP_DATA_STREAM).ok_or(anyhow::anyhow!("no 131"))?;
@@ -351,33 +331,6 @@ fn open_body(stream_id: i64) -> V {
         ("streamId", V::Int(stream_id)),
         ("reason", V::str("motion")),
     ])
-}
-
-/// A Selected Camera Recording Configuration: H.264 High at level 4, `width`x`height` at 30fps,
-/// 800 kbps, a keyframe every 4s; AAC-LC at 16 kHz.
-fn selected(width: u16, height: u16) -> Vec<u8> {
-    let fragment = tlv(&[(1, &4000u32.to_le_bytes())]);
-    let container = tlv(&[(1, &[0]), (2, &fragment)]);
-    let recording = tlv(&[
-        (1, &4000u32.to_le_bytes()),
-        (2, &1u64.to_le_bytes()),
-        (3, &container),
-    ]);
-    let params = tlv(&[
-        (1, &[2]),
-        (2, &[2]),
-        (3, &800u32.to_le_bytes()),
-        (4, &4000u32.to_le_bytes()),
-    ]);
-    let attributes = tlv(&[
-        (1, &width.to_le_bytes()),
-        (2, &height.to_le_bytes()),
-        (3, &[30]),
-    ]);
-    let video = tlv(&[(1, &[0]), (2, &params), (3, &attributes)]);
-    let audio_params = tlv(&[(1, &[1]), (2, &[0]), (3, &[1]), (4, &32u32.to_le_bytes())]);
-    let audio = tlv(&[(1, &[0]), (2, &audio_params)]);
-    tlv(&[(1, &recording), (2, &video), (3, &audio)])
 }
 
 fn tlv_value(v: Option<&Value>) -> anyhow::Result<Vec<(u8, Vec<u8>)>> {
