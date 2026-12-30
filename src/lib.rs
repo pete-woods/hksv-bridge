@@ -43,14 +43,20 @@ pub async fn run(
     };
 
     let http = client::http::client();
+    let (rtcp, rtcp_socket) = camera::stream::Rtcp::bind(config.homekit.stream_address)
+        .await
+        .with_context(|| format!("listening on {} for streams", config.homekit.stream_address))?;
+    tracing::info!(address = %config.homekit.stream_address, port = rtcp.port(), "listening for streams");
     let mut cameras = Vec::new();
     let mut streams = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(rtcp.clone().listen(rtcp_socket, shutdown.clone()));
     for (i, cfg) in config.cameras.iter().enumerate() {
         let camera = camera::Camera::start(cfg.clone(), http.clone(), shutdown.clone());
         let streaming = camera::stream::Streaming::new(
             cfg.clone(),
             config.ffmpeg.clone(),
+            rtcp.clone(),
             camera.sources.clone(),
             shutdown.clone(),
         );

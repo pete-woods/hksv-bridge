@@ -32,7 +32,7 @@ impl Config {
     /// settings, indented to sit under it (six spaces).
     pub fn for_camera(camera: &FakeCamera, password: &str, extra: &str) -> Self {
         Self::new(&format!(
-            "homekit:\n  setup_code: 031-45-154\n  mdns: false\n  base_port: {port}\ncameras:\n  - front:\n      address: {address}\n      username: {user}\n      password: \"{password}\"\n{extra}",
+            "homekit:\n  setup_code: 031-45-154\n  mdns: false\n  base_port: {port}\n  stream_address: 127.0.0.1:0\ncameras:\n  - front:\n      address: {address}\n      username: {user}\n      password: \"{password}\"\n{extra}",
             port = free_port(),
             address = camera.address(),
             user = fake_camera::USERNAME,

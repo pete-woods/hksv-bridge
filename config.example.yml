@@ -11,6 +11,9 @@ homekit:
   bind: 0.0.0.0
   # Camera i (from 0) listens on base_port + i, unless the camera sets port.
   base_port: 51830
+  # Where streams listen, shared by all of them: UDP for live view's RTCP, and TCP for HomeKit
+  # Secure Video. Open it in the firewall along with the cameras' ports and mDNS (UDP 5353).
+  stream_address: 0.0.0.0:51900
 
 ffmpeg:
   path: ffmpeg

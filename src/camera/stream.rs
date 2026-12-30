@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::Value;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -47,6 +48,7 @@ const RESOLUTIONS: [(u16, u16); 12] = [
 pub struct Streaming {
     camera: config::Camera,
     ffmpeg: config::Ffmpeg,
+    rtcp: Arc<Rtcp>,
     sources: watch::Receiver<Option<Arc<Sources>>>,
     state: Mutex<State>,
     tasks: TaskTracker,
@@ -67,10 +69,6 @@ struct Session {
     controller: SocketAddr,
     srtp_key: Vec<u8>,
     ssrc: u32,
-    /// Where the controller sends its RTCP for the video stream.
-    video_return: Arc<UdpSocket>,
-    /// Held so the advertised audio port stays ours; no audio is sent yet.
-    _audio_return: UdpSocket,
     /// The last parameters started, for resume.
     video: Option<Video>,
     running: Option<CancellationToken>,
@@ -95,12 +93,14 @@ impl Streaming {
     pub fn new(
         camera: config::Camera,
         ffmpeg: config::Ffmpeg,
+        rtcp: Arc<Rtcp>,
         sources: watch::Receiver<Option<Arc<Sources>>>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
             camera,
             ffmpeg,
+            rtcp,
             sources,
             state: Mutex::new(State::default()),
             tasks: TaskTracker::new(),
@@ -170,19 +170,8 @@ impl Streaming {
         }
         let srtp_key = [key, salt].concat();
 
-        let local = ctx.local.ip();
-        let bind = |ip| async move { UdpSocket::bind(SocketAddr::new(ip, 0)).await };
-        let (video_return, audio_return) = match (bind(local).await, bind(local).await) {
-            (Ok(v), Ok(a)) => (v, a),
-            (Err(e), _) | (_, Err(e)) => {
-                tracing::warn!(camera = %self.camera.id, error = %e, "binding the stream's RTCP ports");
-                return Err(Status::OutOfResources);
-            }
-        };
-        let ports = (
-            video_return.local_addr().map_or(0, |a| a.port()),
-            audio_return.local_addr().map_or(0, |a| a.port()),
-        );
+        let local = ctx.local.ip().to_canonical();
+        let port = self.rtcp.port;
         let ssrc = ssrc();
 
         let mut state = self.lock();
@@ -210,8 +199,8 @@ impl Streaming {
                     Writer::new()
                         .u8(1, u8::from(local.is_ipv6()))
                         .bytes(2, local.to_string().as_bytes())
-                        .u16(3, ports.0)
-                        .u16(4, ports.1),
+                        .u16(3, port)
+                        .u16(4, port),
                 )
                 .tlv(4, Writer::new().u8(1, 0).bytes(2, key).bytes(3, salt))
                 .tlv(5, audio)
@@ -224,8 +213,6 @@ impl Streaming {
                     controller: SocketAddr::new(ip, video_port),
                     srtp_key,
                     ssrc,
-                    video_return: Arc::new(video_return),
-                    _audio_return: audio_return,
                     video: None,
                     running: None,
                     generation: 0,
@@ -323,7 +310,7 @@ impl Streaming {
         session.running = Some(cancel.clone());
         session.generation += 1;
         let generation = session.generation;
-        let rtcp = session.video_return.clone();
+        let controller = session.controller.ip();
         drop(state);
 
         tracing::info!(
@@ -338,7 +325,7 @@ impl Streaming {
         );
         let this = self.clone();
         self.tasks
-            .spawn(async move { this.stream(id, generation, live, rtcp, cancel).await });
+            .spawn(async move { this.stream(id, generation, live, controller, cancel).await });
         Ok(None)
     }
 
@@ -348,7 +335,7 @@ impl Streaming {
         id: [u8; 16],
         generation: u64,
         live: Live,
-        rtcp: Arc<UdpSocket>,
+        controller: IpAddr,
         cancel: CancellationToken,
     ) {
         let args = ffmpeg::live_args(self.ffmpeg.hwaccel, &live);
@@ -370,7 +357,7 @@ impl Streaming {
                 Ok(Some(status)) => tracing::warn!(camera, session, %status, "ffmpeg ended the live stream"),
                 Err(e) => tracing::warn!(camera, session, error = %e, path = %self.ffmpeg.path.display(), "could not run ffmpeg"),
             },
-            () = quiet(&rtcp) => {
+            () = self.rtcp.quiet(controller) => {
                 tracing::info!(camera, session, "live stream timed out: no RTCP from the controller");
                 cancel.cancel();
             }
@@ -385,6 +372,70 @@ impl Streaming {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The one UDP socket that takes the RTCP controllers send during live view, shared by every
+/// stream of every camera, and when each controller was last heard from.
+pub struct Rtcp {
+    port: u16,
+    heard: Mutex<HashMap<IpAddr, Instant>>,
+}
+
+impl Rtcp {
+    /// Binds `address`; port 0 lets the kernel choose.
+    pub async fn bind(address: SocketAddr) -> std::io::Result<(Arc<Self>, UdpSocket)> {
+        let socket = UdpSocket::bind(address).await?;
+        let port = socket.local_addr()?.port();
+        let rtcp = Arc::new(Self {
+            port,
+            heard: Mutex::new(HashMap::new()),
+        });
+        Ok((rtcp, socket))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Notes who sends RTCP to `socket`, until `shutdown`. The packets themselves are not needed:
+    /// that they arrive says the controller is still watching.
+    pub async fn listen(self: Arc<Self>, socket: UdpSocket, shutdown: CancellationToken) {
+        let mut buf = [0u8; 1500];
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                r = socket.recv_from(&mut buf) => match r {
+                    Ok((_, from)) => {
+                        self.lock().insert(from.ip().to_canonical(), Instant::now());
+                    }
+                    // An ICMP error from an earlier send, say: not the controller going away.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                },
+            }
+        }
+    }
+
+    /// Resolves once `controller` has sent nothing for `RTCP_TIMEOUT`, counting from now.
+    async fn quiet(&self, controller: IpAddr) {
+        let controller = controller.to_canonical();
+        let since = Instant::now();
+        loop {
+            let last = self
+                .lock()
+                .get(&controller)
+                .copied()
+                .map_or(since, |t| t.max(since));
+            let silent = last.elapsed();
+            if silent >= RTCP_TIMEOUT {
+                return;
+            }
+            tokio::time::sleep(RTCP_TIMEOUT - silent).await;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Instant>> {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -448,19 +499,6 @@ fn decode(value: &Value) -> Result<Items, Status> {
     };
     let raw = B64.decode(s).map_err(|_| Status::InvalidValue)?;
     Items::parse(&raw).map_err(|_| Status::InvalidValue)
-}
-
-/// Resolves once `socket` has received nothing for `RTCP_TIMEOUT`.
-async fn quiet(socket: &UdpSocket) {
-    let mut buf = [0u8; 1500];
-    loop {
-        match tokio::time::timeout(RTCP_TIMEOUT, socket.recv(&mut buf)).await {
-            Err(_) => return,
-            Ok(Ok(_)) => {}
-            // An ICMP error from an earlier send, say: not the controller going away.
-            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
 }
 
 /// A random SSRC that fits ffmpeg's signed option.

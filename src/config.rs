@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -48,6 +48,9 @@ pub struct HomeKit {
     pub bind: IpAddr,
     /// Camera `i` (from 0) listens on `base_port + i`, unless it sets `port`.
     pub base_port: u16,
+    /// Where streams listen: UDP for the RTCP controllers send back during live view, shared by
+    /// every stream, and later TCP for HomeKit Data Stream. A firewall must let it in.
+    pub stream_address: SocketAddr,
     /// Advertise the accessories over mDNS. Only tests turn this off.
     pub mdns: bool,
 }
@@ -58,6 +61,7 @@ impl Default for HomeKit {
             setup_code: None,
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             base_port: 51830,
+            stream_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51900),
             mdns: true,
         }
     }
@@ -367,6 +371,17 @@ mod tests {
         expect_that!(cam.onvif_url(), eq("http://10.0.0.2/onvif/device_service"));
         expect_that!(cfg.port(0), eq(51830));
         expect_that!(cfg.homekit.setup_code, none());
+        expect_that!(cfg.homekit.stream_address.to_string(), eq("0.0.0.0:51900"));
+        Ok(())
+    }
+
+    #[gtest]
+    fn parses_a_stream_address() -> Result<()> {
+        let cfg = Config::parse(
+            "homekit:\n  stream_address: 127.0.0.1:0\ncameras:\n  - a:\n      address: h\n      username: u\n      password: p\n",
+        )
+        .or_fail()?;
+        expect_that!(cfg.homekit.stream_address.to_string(), eq("127.0.0.1:0"));
         Ok(())
     }
 

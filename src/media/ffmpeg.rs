@@ -138,7 +138,9 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
             };
             a.extend([
                 "-vf".into(),
-                format!("scale_vaapi=w={w}:h={h}:force_original_aspect_ratio=decrease"),
+                format!(
+                    "scale_vaapi=w={w}:h={h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+                ),
                 "-c:v".into(),
                 "h264_vaapi".into(),
                 "-profile:v".into(),
@@ -281,6 +283,11 @@ mod tests {
         let args = live_args(HwAccel::Vaapi, &live());
         expect_that!(after(&args, "-hwaccel"), some(eq("vaapi")));
         expect_that!(after(&args, "-c:v"), some(eq("h264_vaapi")));
-        expect_that!(after(&args, "-vf"), some(starts_with("scale_vaapi=")));
+        expect_that!(
+            after(&args, "-vf"),
+            some(eq(
+                "scale_vaapi=w=1280:h=720:force_original_aspect_ratio=decrease:force_divisible_by=2"
+            ))
+        );
     }
 }

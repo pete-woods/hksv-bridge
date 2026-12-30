@@ -91,6 +91,17 @@ async fn streams_live_video_over_srtp() -> Result<()> {
         controller::get(&address, 2),
         some(eq(&b"127.0.0.1".to_vec()))
     );
+    let listening = bridge.wait_for_log("listening for streams").await;
+    expect_that!(
+        controller::get(&address, 3).map(|p| format!("port={}", le16(&p))),
+        some(
+            predicate(|p: &String| listening.contains(p.as_str())).with_description(
+                "is the port the bridge listens on for streams",
+                "is another port"
+            )
+        ),
+        "RTCP goes to the one configured stream address: {listening}"
+    );
     let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
 
     select(&mut session, &doc, 1, Some((640, 360)))
