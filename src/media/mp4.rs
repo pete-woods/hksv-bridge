@@ -46,31 +46,68 @@ impl Splitter {
     }
 }
 
-/// Whether an H.264 fragment holds an IDR picture, which starts a sequence a decoder can begin
-/// at. `mdat` holds NAL units, each after its four-byte length, as ffmpeg writes them.
+/// Whether a fragment starts with a sync sample (a keyframe), which a decoder can begin at.
+///
+/// The fragment's headers say so, whatever the codec: the first sample's flags come from the
+/// `trun` box, else the `tfhd` box's defaults, and keyframes lack the "non-sync sample" flag.
+/// A fragment without flags is taken as no keyframe.
 pub fn is_keyframe(fragment: &[u8]) -> bool {
-    let mut at = 0;
-    while let Ok(Some((kind, size))) = box_at(&fragment[at..]) {
-        let Some(b) = fragment.get(at..at + size) else {
-            return false;
-        };
-        if &kind == b"mdat" {
-            let mut nals = &b[8..];
-            while let [a, b, c, d, rest @ ..] = nals {
-                let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
-                let Some(unit) = rest.get(..len) else {
-                    return false;
-                };
-                if unit.first().is_some_and(|h| h & 0x1f == 5) {
-                    return true;
-                }
-                nals = &rest[len..];
-            }
-            return false;
-        }
-        at += size;
+    first_sample_flags(fragment).is_some_and(|f| f & NON_SYNC_SAMPLE == 0)
+}
+
+/// `sample_is_non_sync_sample` in ISO/IEC 14496-12's sample flags.
+const NON_SYNC_SAMPLE: u32 = 0x0001_0000;
+
+fn first_sample_flags(fragment: &[u8]) -> Option<u32> {
+    let moof = child(fragment, b"moof")?;
+    let traf = child(moof, b"traf")?;
+    let trun = full_box(child(traf, b"trun")?)?;
+    let (flags, body) = trun;
+    // sample_count, then the data offset if present.
+    let mut at = 4 + if flags & 0x1 != 0 { 4 } else { 0 };
+    if flags & 0x4 != 0 {
+        return u32_at(body, at);
     }
-    false
+    if flags & 0x400 != 0 {
+        // The first sample's duration and size come before its flags, if present.
+        at += if flags & 0x100 != 0 { 4 } else { 0 };
+        at += if flags & 0x200 != 0 { 4 } else { 0 };
+        return u32_at(body, at);
+    }
+    let (flags, body) = full_box(child(traf, b"tfhd")?)?;
+    if flags & 0x20 == 0 {
+        return None;
+    }
+    // track_ID, then the optional fields before default_sample_flags.
+    let mut at = 4;
+    for (bit, len) in [(0x1, 8), (0x2, 4), (0x8, 4), (0x10, 4)] {
+        if flags & bit != 0 {
+            at += len;
+        }
+    }
+    u32_at(body, at)
+}
+
+/// The payload of the first `kind` box among the boxes in `b`.
+fn child<'a>(mut b: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    while let Ok(Some((k, size))) = box_at(b) {
+        let whole = b.get(..size)?;
+        if &k == kind {
+            let header = if u32_at(whole, 0) == Some(1) { 16 } else { 8 };
+            return whole.get(header..);
+        }
+        b = &b[size..];
+    }
+    None
+}
+
+/// A full box's flags and the payload after its version and flags.
+fn full_box(payload: &[u8]) -> Option<(u32, &[u8])> {
+    Some((u32_at(payload, 0)? & 0x00ff_ffff, payload.get(4..)?))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
 /// The type and size of the box at the start of `b`, once its header has arrived.
@@ -141,18 +178,50 @@ mod tests {
 
     #[gtest]
     fn finds_keyframes() {
-        let nal = |kind: u8| {
-            let mut n = 3u32.to_be_bytes().to_vec();
-            n.extend([kind, 0xaa, 0xbb]);
-            n
+        let full = |kind: &[u8; 4], flags: u32, body: &[u8]| {
+            let mut payload = flags.to_be_bytes().to_vec();
+            payload.extend(body);
+            mp4_box(kind, &payload)
         };
-        let fragment = |nals: &[u8]| {
-            let mdat: Vec<u8> = nals.iter().flat_map(|k| nal(*k)).collect();
-            [mp4_box(b"moof", &[0; 16]), mp4_box(b"mdat", &mdat)].concat()
+        let fragment = |tfhd: Vec<u8>, trun: Vec<u8>| {
+            let traf = mp4_box(b"traf", &[tfhd, trun].concat());
+            let moof = mp4_box(b"moof", &[mp4_box(b"mfhd", &[0; 8]), traf].concat());
+            [moof, mp4_box(b"mdat", &[0xaa; 9])].concat()
         };
-        // An access unit delimiter and SEI, then the IDR slice.
-        expect_true!(is_keyframe(&fragment(&[0x09, 0x06, 0x65])));
-        expect_false!(is_keyframe(&fragment(&[0x09, 0x41])), "a P slice");
+        // As ffmpeg writes them: the track's defaults say "not a keyframe" (base data offset
+        // absent, default duration, size and flags present)...
+        let tfhd = full(
+            b"tfhd",
+            0x02_0038,
+            &[0, 0, 0, 1, 0, 0, 0x0e, 0x10, 0, 0, 0, 9, 1, 1, 0, 0],
+        );
+        let trun = |flags: u32, rest: &[u8]| {
+            let mut body = 1u32.to_be_bytes().to_vec();
+            body.extend(rest);
+            full(b"trun", flags, &body)
+        };
+        // ...and a keyframe's run gives its own first-sample flags, after the data offset.
+        let key = trun(0x5, &[0, 0, 0, 0x70, 0x02, 0, 0, 0]);
+        let delta = trun(0x1, &[0, 0, 0, 0x70]);
+        expect_true!(is_keyframe(&fragment(tfhd.clone(), key)));
+        expect_false!(
+            is_keyframe(&fragment(tfhd.clone(), delta.clone())),
+            "a delta frame"
+        );
+
+        let per_sample = trun(
+            0x701,
+            &[0, 0, 0, 0x70, 0, 0, 0x0e, 0x10, 0, 0, 0, 9, 0x02, 0, 0, 0],
+        );
+        expect_true!(
+            is_keyframe(&fragment(tfhd.clone(), per_sample)),
+            "flags given per sample"
+        );
+        let no_defaults = full(b"tfhd", 0x02_0000, &[0, 0, 0, 1]);
+        expect_false!(
+            is_keyframe(&fragment(no_defaults, delta)),
+            "no flags at all"
+        );
         expect_false!(is_keyframe(&[0, 0, 0, 9]), "truncated");
     }
 

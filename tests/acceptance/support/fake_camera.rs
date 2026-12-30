@@ -31,6 +31,8 @@ pub struct FakeCamera {
 struct Shared {
     inner: Mutex<Inner>,
     queued: Notify,
+    /// The main stream is H.265 rather than H.264.
+    h265: bool,
 }
 
 #[derive(Default)]
@@ -47,7 +49,19 @@ struct Inner {
 
 impl FakeCamera {
     pub async fn start() -> Self {
-        let state = Arc::new(Shared::default());
+        Self::serve(false).await
+    }
+
+    /// A camera whose main stream is H.265, as many cameras send by default.
+    pub async fn start_h265() -> Self {
+        Self::serve(true).await
+    }
+
+    async fn serve(h265: bool) -> Self {
+        let state = Arc::new(Shared {
+            h265,
+            ..Shared::default()
+        });
         let app = Router::new()
             .route("/onvif/device_service", post(device))
             .route("/onvif/Media", post(media))
@@ -199,8 +213,15 @@ async fn media(State(state): State<Arc<Shared>>, headers: HeaderMap, body: Strin
         count(&state, "GetProfiles");
         return soap(&format!(
             "<trt:GetProfilesResponse>{}{}</trt:GetProfilesResponse>",
-            profile("Profile_1", "mainStream", 1280, 720, 10),
-            profile("Profile_2", "subStream", 320, 180, 15)
+            profile(
+                "Profile_1",
+                "mainStream",
+                if state.h265 { "H265" } else { "H264" },
+                1280,
+                720,
+                10
+            ),
+            profile("Profile_2", "subStream", "H264", 320, 180, 15)
         ));
     }
     if body.contains("GetStreamUri") {
@@ -405,9 +426,16 @@ fn authorize(state: &Shared, body: &str) -> Result<(), Response> {
 
 async fn main_stream(State(state): State<Arc<Shared>>) -> Response {
     count(&state, "main.ts");
-    let video = tokio::task::spawn_blocking(|| video().main.clone())
-        .await
-        .expect("make video");
+    let h265 = state.h265;
+    let video = tokio::task::spawn_blocking(move || {
+        if h265 {
+            h265_video().clone()
+        } else {
+            video().main.clone()
+        }
+    })
+    .await
+    .expect("make video");
     live(state, &video)
 }
 
@@ -429,27 +457,32 @@ const VIDEO_SECONDS: usize = 30;
 
 fn video() -> &'static Videos {
     static VIDEOS: std::sync::OnceLock<Videos> = std::sync::OnceLock::new();
-    VIDEOS.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("video dir");
-        let make = |name: &str, size: &str| {
-            let path = dir.path().join(name);
-            let status = std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-                .arg(format!("testsrc2=size={size}:rate=10"))
-                .args(["-t", &VIDEO_SECONDS.to_string()])
-                .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "10"])
-                .args(["-pix_fmt", "yuv420p", "-f", "mpegts"])
-                .arg(&path)
-                .status()
-                .expect("run ffmpeg to make the test video");
-            assert!(status.success(), "ffmpeg failed to make {name}");
-            Arc::new(std::fs::read(&path).expect("read test video"))
-        };
-        Videos {
-            main: make("main.ts", "1280x720"),
-            sub: make("sub.ts", "320x180"),
-        }
+    VIDEOS.get_or_init(|| Videos {
+        main: make_video("main.ts", "1280x720", "libx264"),
+        sub: make_video("sub.ts", "320x180", "libx264"),
     })
+}
+
+/// The main stream of a camera sending H.265, made once per test run.
+fn h265_video() -> &'static Arc<Vec<u8>> {
+    static VIDEO: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+    VIDEO.get_or_init(|| make_video("main.ts", "1280x720", "libx265"))
+}
+
+fn make_video(name: &str, size: &str, encoder: &str) -> Arc<Vec<u8>> {
+    let dir = tempfile::tempdir().expect("video dir");
+    let path = dir.path().join(name);
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=size={size}:rate=10"))
+        .args(["-t", &VIDEO_SECONDS.to_string()])
+        .args(["-c:v", encoder, "-preset", "ultrafast", "-g", "10"])
+        .args(["-pix_fmt", "yuv420p", "-f", "mpegts"])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg to make the test video");
+    assert!(status.success(), "ffmpeg failed to make {name}");
+    Arc::new(std::fs::read(&path).expect("read test video"))
 }
 
 /// Serves `video` at the pace it plays, like a camera's live stream, after a second's head start.
@@ -501,9 +534,9 @@ fn count(state: &Shared, action: &str) {
         .or_default() += 1;
 }
 
-fn profile(token: &str, name: &str, width: u32, height: u32, fps: u32) -> String {
+fn profile(token: &str, name: &str, encoding: &str, width: u32, height: u32, fps: u32) -> String {
     format!(
-        "<trt:Profiles token=\"{token}\" fixed=\"true\"><tt:Name>{name}</tt:Name><tt:VideoEncoderConfiguration token=\"VE_{token}\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:Quality>3</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration></trt:Profiles>"
+        "<trt:Profiles token=\"{token}\" fixed=\"true\"><tt:Name>{name}</tt:Name><tt:VideoEncoderConfiguration token=\"VE_{token}\"><tt:Name>VideoEncoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{encoding}</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution><tt:Quality>3</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>1024</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration></trt:Profiles>"
     )
 }
 

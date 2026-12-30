@@ -101,69 +101,13 @@ async fn offers_homekit_secure_video() -> Result<()> {
 #[gtest]
 #[tokio::test]
 async fn records_motion_with_the_prebuffer() -> Result<()> {
-    let camera = FakeCamera::start().await;
-    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
-    let (doc, mut session) = connect(&bridge).await.or_fail()?;
-    turn_on(&mut session, &doc, 1280, 720).await.or_fail()?;
-    bridge.wait_for_log("prebuffer full").await;
+    records_motion(FakeCamera::start().await).await
+}
 
-    let mut stream = open_data_stream(&mut session, &doc).await.or_fail()?;
-    camera.motion(true);
-    let opened = Instant::now();
-    let id = stream
-        .request("dataSend", "open", open_body(1))
-        .await
-        .or_fail()?;
-    let response = stream.next(Duration::from_secs(5)).await.or_fail()?;
-    assert_that!(response.is("response", "dataSend", "open"), eq(true));
-    expect_that!(response.header.int("id"), some(eq(id)));
-    expect_that!(response.header.int("status"), some(eq(0)));
-
-    let segments = receive(&mut stream, 3, Duration::from_secs(20))
-        .await
-        .or_fail()?;
-    stream
-        .event(
-            "dataSend",
-            "close",
-            V::map(&[("streamId", V::Int(1)), ("reason", V::Int(0))]),
-        )
-        .await
-        .or_fail()?;
-
-    expect_that!(
-        segments
-            .iter()
-            .map(|s| (s.kind.as_str(), s.sequence))
-            .collect::<Vec<_>>(),
-        elements_are![
-            eq(&("mediaInitialization", 1)),
-            eq(&("mediaFragment", 2)),
-            eq(&("mediaFragment", 3))
-        ]
-    );
-    expect_that!(
-        segments[1].at - opened,
-        lt(Duration::from_secs(3)),
-        "the first four-second fragment comes from the prebuffer, faster than the camera could fill it"
-    );
-    let probe = ffprobe(&segments).await.or_fail()?;
-    let video = &probe["streams"][0];
-    expect_that!(video["codec_name"], eq(&json!("h264")));
-    expect_that!(video["profile"], eq(&json!("High")));
-    expect_that!(video["level"], eq(&json!(40)));
-    expect_that!(
-        (&video["width"], &video["height"]),
-        eq((&json!(1280), &json!(720)))
-    );
-    let seconds: f64 = probe["format"]["duration"]
-        .as_str()
-        .and_then(|d| d.parse().ok())
-        .or_fail()?;
-    expect_that!(seconds, near(8.0, 0.6), "two fragments of four seconds");
-
-    bridge.wait_for_log("hub closed it").await;
-    Ok(())
+#[gtest]
+#[tokio::test]
+async fn records_motion_from_an_h265_camera() -> Result<()> {
+    records_motion(FakeCamera::start_h265().await).await
 }
 
 #[gtest]
@@ -290,6 +234,78 @@ async fn ffprobe(segments: &[Segment]) -> anyhow::Result<Value> {
         anyhow::bail!("ffprobe: {}", String::from_utf8_lossy(&out.stderr));
     }
     Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// Records motion from `camera`: the hub opens a recording, gets the prebuffer at once and the
+/// rest as the camera sends it, all as H.264 to its choice.
+async fn records_motion(camera: FakeCamera) -> Result<()> {
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    turn_on(&mut session, &doc, 1280, 720).await.or_fail()?;
+    bridge.wait_for_log("prebuffer full").await;
+    expect_that!(
+        camera.calls("main.ts"),
+        ge(1),
+        "the prebuffer copies the main stream"
+    );
+
+    let mut stream = open_data_stream(&mut session, &doc).await.or_fail()?;
+    camera.motion(true);
+    let opened = Instant::now();
+    let id = stream
+        .request("dataSend", "open", open_body(1))
+        .await
+        .or_fail()?;
+    let response = stream.next(Duration::from_secs(5)).await.or_fail()?;
+    assert_that!(response.is("response", "dataSend", "open"), eq(true));
+    expect_that!(response.header.int("id"), some(eq(id)));
+    expect_that!(response.header.int("status"), some(eq(0)));
+
+    let segments = receive(&mut stream, 3, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    stream
+        .event(
+            "dataSend",
+            "close",
+            V::map(&[("streamId", V::Int(1)), ("reason", V::Int(0))]),
+        )
+        .await
+        .or_fail()?;
+
+    expect_that!(
+        segments
+            .iter()
+            .map(|s| (s.kind.as_str(), s.sequence))
+            .collect::<Vec<_>>(),
+        elements_are![
+            eq(&("mediaInitialization", 1)),
+            eq(&("mediaFragment", 2)),
+            eq(&("mediaFragment", 3))
+        ]
+    );
+    expect_that!(
+        segments[1].at - opened,
+        lt(Duration::from_secs(3)),
+        "the first four-second fragment comes from the prebuffer, faster than the camera could fill it"
+    );
+    let probe = ffprobe(&segments).await.or_fail()?;
+    let video = &probe["streams"][0];
+    expect_that!(video["codec_name"], eq(&json!("h264")));
+    expect_that!(video["profile"], eq(&json!("High")));
+    expect_that!(video["level"], eq(&json!(40)));
+    expect_that!(
+        (&video["width"], &video["height"]),
+        eq((&json!(1280), &json!(720)))
+    );
+    let seconds: f64 = probe["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse().ok())
+        .or_fail()?;
+    expect_that!(seconds, near(8.0, 0.6), "two fragments of four seconds");
+
+    bridge.wait_for_log("hub closed it").await;
+    Ok(())
 }
 
 async fn connect(bridge: &Bridge) -> anyhow::Result<(Value, Session)> {

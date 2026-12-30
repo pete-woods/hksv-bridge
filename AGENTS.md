@@ -36,7 +36,7 @@ cargo test --test acceptance
 cargo test --test acceptance motion
 ```
 
-The acceptance tests need `ffmpeg` on `PATH`, with libx264 and AAC.
+The acceptance tests need `ffmpeg` on `PATH`, with libx264, libx265 and AAC.
 
 ## Code style
 

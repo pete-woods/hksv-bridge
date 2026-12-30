@@ -166,9 +166,11 @@ pub async fn discover(client: &onvif::Client, config: &config::Camera) -> onvif:
         .await?
         .into_iter()
         .filter(|p| {
-            p.video
-                .as_ref()
-                .is_some_and(|v| v.encoding.eq_ignore_ascii_case("H264"))
+            p.video.as_ref().is_some_and(|v| {
+                ["H264", "H265"]
+                    .iter()
+                    .any(|c| v.encoding.eq_ignore_ascii_case(c))
+            })
         })
         .collect();
     profiles.sort_by_key(|p| {
@@ -179,7 +181,7 @@ pub async fn discover(client: &onvif::Client, config: &config::Camera) -> onvif:
     let (Some(sub_profile), Some(main_profile)) = (profiles.first(), profiles.last()) else {
         return Err(onvif::Error::Missing {
             url: redact::url(&config.onvif_url()),
-            what: "H.264 media profile",
+            what: "H.264 or H.265 media profile",
         });
     };
 

@@ -25,7 +25,7 @@ Stream) is the bridge's own; ffmpeg does the media.
 
 ## Requirements
 
-- A camera with ONVIF (Profile S for streams, events for motion). Anything ffmpeg can read works
+- A camera with ONVIF (Profile S for streams, events for motion), sending H.264 or H.265. Anything ffmpeg can read works
   too, with the stream URLs set by hand.
 - `ffmpeg` with libx264 and AAC, or with VAAPI for an Intel GPU.
 - A home hub (an Apple TV or HomePod) for HomeKit Secure Video and for viewing away from home.
@@ -132,7 +132,7 @@ cargo test
 ```
 
 The acceptance tests run the real binary against a fake ONVIF camera and an independent fake
-HomeKit controller; they need `ffmpeg` with libx264 and AAC on `PATH`. `nix develop` gives a
+HomeKit controller; they need `ffmpeg` with libx264, libx265 and AAC on `PATH`. `nix develop` gives a
 shell with everything.
 
 ## Licence
