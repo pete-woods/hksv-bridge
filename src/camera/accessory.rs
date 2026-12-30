@@ -60,6 +60,10 @@ pub fn database(camera: &Camera, streaming: &Arc<Streaming>) -> Arc<Database> {
         Service::new(svc::PROTOCOL_INFORMATION)
             .with(Characteristic::new(ch::VERSION, Format::String, Perms::R).value("1.1.0")),
         stream_management(streaming),
+        // HomeKit's IP camera profile requires a microphone alongside the stream service, even
+        // for a camera that sends no audio; without one the Home app never streams.
+        Service::new(svc::MICROPHONE)
+            .with(Characteristic::new(ch::MUTE, Format::Bool, Perms::RWE).value(false)),
     ];
     if camera.config.events != Events::None {
         services.push(

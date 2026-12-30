@@ -19,6 +19,8 @@ const SUPPORTED_VIDEO: &str = "114";
 const SELECTED: &str = "117";
 const SETUP_ENDPOINTS: &str = "118";
 const STREAMING_STATUS: &str = "120";
+const MICROPHONE: &str = "112";
+const MUTE: &str = "11A";
 
 const SESSION: [u8; 16] = *b"live-session-001";
 const KEY: [u8; 16] = *b"0123456789abcdef";
@@ -70,6 +72,13 @@ async fn offers_h264_live_streams() -> Result<()> {
     expect_that!(
         sizes,
         superset_of([(1920, 1080), (1280, 720), (640, 360), (320, 180)])
+    );
+
+    let microphone = service(&doc, MICROPHONE);
+    expect_that!(
+        microphone.and_then(|m| value(m, MUTE)),
+        some(eq(&json!(false))),
+        "HomeKit's camera profile needs a Microphone service with Mute"
     );
 
     let status = tlv_value(value(management, STREAMING_STATUS)).or_fail()?;

@@ -530,6 +530,7 @@ async fn get_characteristics(
         } else {
             Err(Status::NotFound)
         };
+        tracing::trace!(accessory = %acc.id, aid, iid, status = ?result.as_ref().err(), "read");
         let mut item = json!({"aid": aid, "iid": iid});
         match result {
             Ok(v) => {
@@ -598,6 +599,16 @@ async fn put_characteristics(
         {
             result = acc.db.write(iid, v.clone(), ctx).await;
         }
+        // Values stay out of the log: some carry keys, such as SetupEndpoints' SRTP key.
+        tracing::trace!(
+            accessory = %acc.id,
+            aid,
+            iid,
+            ev = ?item.get("ev"),
+            write = item.get("value").is_some(),
+            status = ?result.as_ref().err(),
+            "write"
+        );
         let wants_response = item.get("r").and_then(Value::as_bool).unwrap_or(false);
         let mut entry = json!({"aid": aid, "iid": iid});
         match result {
