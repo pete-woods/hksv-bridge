@@ -1,0 +1,11 @@
+# Real camera details and credentials.
+/config.yml
+
+/target/
+
+# Pairing keys and state written by local runs.
+/state/
+
+# AI
+/.claude
+

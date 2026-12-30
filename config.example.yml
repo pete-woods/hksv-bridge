@@ -1,0 +1,39 @@
+# hksv-bridge config. Copy to config.yml (git-ignored) or /etc/hksv-bridge/config.yml.
+
+# Where pairing keys and state are kept. Optional: --state-dir and systemd's STATE_DIRECTORY
+# take precedence, and the default is $XDG_STATE_HOME/hksv-bridge.
+# state_dir: /var/lib/hksv-bridge
+
+homekit:
+  # The code to enter in the Home app. Optional: one is generated on first start and logged.
+  # setup_code: "031-45-154"
+  # The address the accessories listen on.
+  bind: 0.0.0.0
+  # Camera i (from 0) listens on base_port + i, unless the camera sets port.
+  base_port: 51830
+
+ffmpeg:
+  path: ffmpeg
+  # none (libx264) or vaapi (Intel GPU, /dev/dri/renderD128).
+  hwaccel: none
+
+cameras:
+  # Each camera is listed under an id: lowercase, stable, and used for its pairing state.
+  - front:
+      # The camera's ONVIF endpoint: host, host:port, or a URL. Streams, the snapshot URL and
+      # motion events are discovered over ONVIF.
+      address: 10.1.1.4
+      username: admin
+      password: change-me
+      # The name HomeKit shows. Defaults to the id in title case.
+      # name: Front
+      # port: 51830
+      # Where motion events come from: onvif (default) or none.
+      # events: onvif
+      # Seconds MotionDetected stays on after the last motion event.
+      # motion_hold: 10
+      # Overrides for anything ONVIF would discover.
+      # streams:
+      #   main: rtsp://10.1.1.4:554/Streaming/Channels/101
+      #   sub: rtsp://10.1.1.4:554/Streaming/Channels/102
+      #   snapshot: http://10.1.1.4/onvif-http/snapshot?Profile_1

@@ -1,0 +1,27 @@
+[package]
+name = "hksv-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Bridges ONVIF/RTSP cameras to Apple HomeKit, with HomeKit Secure Video"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process", "fs"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+googletest = "0.15"
+libc = "0.2"
+tempfile = "3"
+
+[dev-dependencies.tokio]
+version = "1"
+features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "net", "test-util"]

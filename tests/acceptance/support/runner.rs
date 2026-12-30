@@ -1,0 +1,170 @@
+//! Runs the hksv-bridge binary for a test, with a config and state directory of its own, and
+//! collects its logs.
+
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Notify;
+
+/// A config for one run. Build it, then [`Config::start`] the binary with it.
+pub struct Config {
+    dir: tempfile::TempDir,
+    yaml: String,
+}
+
+impl Config {
+    /// A config with `yaml` as its text. The setup code, mDNS and the state directory are filled
+    /// in unless `yaml` sets them.
+    pub fn new(yaml: &str) -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("temp dir"),
+            yaml: yaml.to_string(),
+        }
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    pub async fn start(self) -> Bridge {
+        let path = self.dir.path().join("config.yml");
+        std::fs::write(&path, &self.yaml).expect("write config");
+        Bridge::spawn(self, &path)
+    }
+}
+
+pub struct Bridge {
+    config: Config,
+    child: Child,
+    logs: Logs,
+}
+
+impl Bridge {
+    fn spawn(config: Config, path: &Path) -> Self {
+        let home = config.dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hksv-bridge"));
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("TMPDIR", config.dir.path())
+            .env("RUST_LOG", "debug,hksv_bridge=trace")
+            .env("NO_COLOR", "1")
+            .arg("--config")
+            .arg(path)
+            .arg("--state-dir")
+            .arg(config.state_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("start hksv-bridge");
+        let logs = Logs::default();
+        logs.follow(child.stdout.take().expect("stdout"));
+        logs.follow(child.stderr.take().expect("stderr"));
+        Self {
+            config,
+            child,
+            logs,
+        }
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.config.state_dir()
+    }
+
+    pub fn logs(&self) -> &Logs {
+        &self.logs
+    }
+
+    /// Waits for a log line containing `needle`, and returns it.
+    pub async fn wait_for_log(&self, needle: &str) -> String {
+        self.logs.wait_for(needle, Duration::from_secs(20)).await
+    }
+
+    /// Asks the bridge to stop, as systemd would, and waits for it to exit.
+    pub async fn stop(mut self) -> ExitStatus {
+        if let Some(pid) = self.child.id() {
+            // SAFETY: kill(2) on a child we own; the worst case is a stale pid, which is harmless.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("bridge did not stop within 10s of SIGTERM")
+            .expect("wait for bridge")
+    }
+
+    /// Waits for the bridge to exit on its own.
+    pub async fn exit(mut self) -> ExitStatus {
+        tokio::time::timeout(Duration::from_secs(20), self.child.wait())
+            .await
+            .expect("bridge did not exit")
+            .expect("wait for bridge")
+    }
+}
+
+/// Every line the bridge wrote to stdout and stderr, echoed to the test's output as it arrives.
+#[derive(Clone, Default)]
+pub struct Logs {
+    lines: Arc<Mutex<Vec<String>>>,
+    changed: Arc<Notify>,
+}
+
+impl Logs {
+    pub fn all(&self) -> String {
+        self.lines.lock().expect("logs lock").join("\n")
+    }
+
+    pub fn contains(&self, needle: &str) -> bool {
+        self.lines
+            .lock()
+            .expect("logs lock")
+            .iter()
+            .any(|l| l.contains(needle))
+    }
+
+    pub async fn wait_for(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let changed = self.changed.notified();
+            if let Some(line) = self
+                .lines
+                .lock()
+                .expect("logs lock")
+                .iter()
+                .find(|l| l.contains(needle))
+            {
+                return line.clone();
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                panic!("no log line containing {needle:?} within {timeout:?}");
+            }
+        }
+    }
+
+    fn follow(&self, out: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
+        let logs = self.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("bridge| {line}");
+                logs.lines.lock().expect("logs lock").push(line);
+                logs.changed.notify_waiters();
+            }
+        });
+    }
+}
+
+/// A TCP port that was free a moment ago.
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("free port")
+        .port()
+}
