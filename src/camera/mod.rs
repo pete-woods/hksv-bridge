@@ -2,6 +2,7 @@
 
 pub mod accessory;
 pub mod snapshot;
+pub mod stream;
 
 use std::sync::Arc;
 use std::time::Duration;

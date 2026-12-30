@@ -7,6 +7,7 @@ use tokio::sync::watch;
 
 use tokio_util::sync::CancellationToken;
 
+use super::stream::{self, Streaming};
 use super::{Camera, Sources};
 use crate::config::Events;
 use crate::hap::accessory::{Characteristic, Database, Format, Perms, Service, Status};
@@ -14,7 +15,7 @@ use crate::hap::types::{characteristic as ch, service as svc};
 
 /// Builds the camera's accessory database. Information the camera reports over ONVIF is read
 /// live, so it appears once discovery succeeds.
-pub fn database(camera: &Camera) -> Arc<Database> {
+pub fn database(camera: &Camera, streaming: &Arc<Streaming>) -> Arc<Database> {
     let name = camera.config.name.as_str();
     let sources = &camera.sources;
     let info = |pick: fn(&Sources) -> String, fallback: &'static str| {
@@ -58,6 +59,7 @@ pub fn database(camera: &Camera) -> Arc<Database> {
             )),
         Service::new(svc::PROTOCOL_INFORMATION)
             .with(Characteristic::new(ch::VERSION, Format::String, Perms::R).value("1.1.0")),
+        stream_management(streaming),
     ];
     if camera.config.events != Events::None {
         services.push(
@@ -67,6 +69,72 @@ pub fn database(camera: &Camera) -> Arc<Database> {
         );
     }
     Database::new(services)
+}
+
+/// Camera RTP Stream Management: live view.
+fn stream_management(streaming: &Arc<Streaming>) -> Service {
+    let (status, setup, setup_write, selected, select) = (
+        streaming.clone(),
+        streaming.clone(),
+        streaming.clone(),
+        streaming.clone(),
+        streaming.clone(),
+    );
+    Service::new(svc::CAMERA_RTP_STREAM_MANAGEMENT)
+        .tag("stream")
+        .with(
+            Characteristic::new(
+                ch::SUPPORTED_VIDEO_STREAM_CONFIGURATION,
+                Format::Tlv8,
+                Perms::R,
+            )
+            .value(stream::supported_video()),
+        )
+        .with(
+            Characteristic::new(
+                ch::SUPPORTED_AUDIO_STREAM_CONFIGURATION,
+                Format::Tlv8,
+                Perms::R,
+            )
+            .value(stream::supported_audio()),
+        )
+        .with(
+            Characteristic::new(ch::SUPPORTED_RTP_CONFIGURATION, Format::Tlv8, Perms::R)
+                .value(stream::supported_rtp()),
+        )
+        .with(
+            Characteristic::new(
+                ch::SELECTED_RTP_STREAM_CONFIGURATION,
+                Format::Tlv8,
+                Perms::RW,
+            )
+            .on_read(move |_| {
+                let v = selected.selected();
+                async move { Ok(v) }
+            })
+            .on_write(move |v, _| {
+                let select = select.clone();
+                async move { select.select(v).await }
+            }),
+        )
+        .with(
+            Characteristic::new(ch::SETUP_ENDPOINTS, Format::Tlv8, Perms::RW)
+                .on_read(move |ctx| {
+                    let v = setup.setup_response(&ctx);
+                    async move { Ok(v) }
+                })
+                .on_write(move |v, ctx| {
+                    let setup = setup_write.clone();
+                    async move { setup.setup_endpoints(v, ctx).await }
+                }),
+        )
+        .with(
+            Characteristic::new(ch::STREAMING_STATUS, Format::Tlv8, Perms::RE).on_read(move |_| {
+                let v = status.status();
+                async move { Ok(v) }
+            }),
+        )
+        .with(Characteristic::new(ch::ACTIVE, Format::Uint8, Perms::RWE).value(1))
 }
 
 /// Keeps `MotionDetected` in step with the camera's motion, until `shutdown`.

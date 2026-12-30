@@ -41,6 +41,8 @@ struct Inner {
     /// Requests by action name.
     calls: BTreeMap<String, u32>,
     refused: u32,
+    /// Video streams being read now.
+    viewers: usize,
 }
 
 impl FakeCamera {
@@ -52,6 +54,8 @@ impl FakeCamera {
             .route("/onvif/Events", post(events))
             .route("/onvif/Events/pull/{id}", post(pull_point))
             .route("/snapshot.jpg", get(snapshot))
+            .route("/main.ts", get(main_stream))
+            .route("/sub.ts", get(sub_stream))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -112,6 +116,23 @@ impl FakeCamera {
             .get(action)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// How many of the camera's video streams are being read now.
+    pub fn viewers(&self) -> usize {
+        self.state.inner.lock().expect("lock").viewers
+    }
+
+    /// Waits until `n` video streams are being read.
+    pub async fn wait_for_viewers(&self, n: usize, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while self.viewers() != n {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
     }
 
     /// Waits until at least `n` pull-point subscriptions are open.
@@ -380,6 +401,94 @@ fn authorize(state: &Shared, body: &str) -> Result<(), Response> {
             "The action requested requires authorization and the sender is not authorized",
         ))
     }
+}
+
+async fn main_stream(State(state): State<Arc<Shared>>) -> Response {
+    count(&state, "main.ts");
+    let video = tokio::task::spawn_blocking(|| video().main.clone())
+        .await
+        .expect("make video");
+    live(state, &video)
+}
+
+async fn sub_stream(State(state): State<Arc<Shared>>) -> Response {
+    count(&state, "sub.ts");
+    let video = tokio::task::spawn_blocking(|| video().sub.clone())
+        .await
+        .expect("make video");
+    live(state, &video)
+}
+
+/// Test videos, made once per test run.
+struct Videos {
+    main: Arc<Vec<u8>>,
+    sub: Arc<Vec<u8>>,
+}
+
+const VIDEO_SECONDS: usize = 30;
+
+fn video() -> &'static Videos {
+    static VIDEOS: std::sync::OnceLock<Videos> = std::sync::OnceLock::new();
+    VIDEOS.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("video dir");
+        let make = |name: &str, size: &str| {
+            let path = dir.path().join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=size={size}:rate=10"))
+                .args(["-t", &VIDEO_SECONDS.to_string()])
+                .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "10"])
+                .args(["-pix_fmt", "yuv420p", "-f", "mpegts"])
+                .arg(&path)
+                .status()
+                .expect("run ffmpeg to make the test video");
+            assert!(status.success(), "ffmpeg failed to make {name}");
+            Arc::new(std::fs::read(&path).expect("read test video"))
+        };
+        Videos {
+            main: make("main.ts", "1280x720"),
+            sub: make("sub.ts", "320x180"),
+        }
+    })
+}
+
+/// Serves `video` at the pace it plays, like a camera's live stream, after a second's head start.
+fn live(state: Arc<Shared>, video: &Arc<Vec<u8>>) -> Response {
+    struct Viewer(Arc<Shared>);
+    impl Drop for Viewer {
+        fn drop(&mut self) {
+            self.0.inner.lock().expect("lock").viewers -= 1;
+        }
+    }
+    state.inner.lock().expect("lock").viewers += 1;
+    let viewer = Viewer(state);
+    let video = video.clone();
+    let tick = Duration::from_millis(100);
+    let per_tick = video.len().div_ceil(VIDEO_SECONDS * 10);
+    let first = (per_tick * 10).min(video.len());
+    let stream = futures_util::stream::unfold((0usize, viewer), move |(at, viewer)| {
+        let video = video.clone();
+        async move {
+            if at >= video.len() {
+                return None;
+            }
+            let end = if at == 0 {
+                first
+            } else {
+                (at + per_tick).min(video.len())
+            };
+            if at > 0 {
+                tokio::time::sleep(tick).await;
+            }
+            let chunk = Bytes::copy_from_slice(&video[at..end]);
+            Some((Ok::<_, std::io::Error>(chunk), (end, viewer)))
+        }
+    });
+    (
+        [(header::CONTENT_TYPE, "video/mp2t")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 fn count(state: &Shared, action: &str) {

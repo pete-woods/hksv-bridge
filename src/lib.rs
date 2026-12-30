@@ -4,6 +4,7 @@ pub mod camera;
 pub mod client;
 pub mod config;
 pub mod hap;
+pub mod media;
 pub mod motion;
 pub mod onvif;
 pub mod random;
@@ -43,10 +44,17 @@ pub async fn run(
 
     let http = client::http::client();
     let mut cameras = Vec::new();
+    let mut streams = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
     for (i, cfg) in config.cameras.iter().enumerate() {
         let camera = camera::Camera::start(cfg.clone(), http.clone(), shutdown.clone());
-        let db = camera::accessory::database(&camera);
+        let streaming = camera::stream::Streaming::new(
+            cfg.clone(),
+            config.ffmpeg.clone(),
+            camera.sources.clone(),
+            shutdown.clone(),
+        );
+        let db = camera::accessory::database(&camera, &streaming);
         let mut store = hap::store::Store::open(&state_dir, &cfg.id)
             .with_context(|| format!("loading pairing state for camera {}", cfg.id))?;
         store.track_database(db.shape_hash())?;
@@ -97,6 +105,7 @@ pub async fn run(
             ));
         }
         cameras.push(camera);
+        streams.push(streaming);
     }
     tracing::info!(cameras = config.cameras.len(), "ready");
 
@@ -104,6 +113,12 @@ pub async fn run(
     tracing::info!("shutting down");
     let stopped = async {
         futures_join_all(cameras.into_iter().map(camera::Camera::stopped)).await;
+        futures_join_all(
+            streams
+                .into_iter()
+                .map(|s| async move { s.stopped().await }),
+        )
+        .await;
         while tasks.join_next().await.is_some() {}
     };
     if tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
