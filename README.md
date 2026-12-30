@@ -4,14 +4,17 @@ Bridges ONVIF/RTSP cameras to Apple HomeKit, with HomeKit Secure Video.
 
 Each camera becomes its own HomeKit accessory. The bridge talks to the cameras directly, with no
 NVR, broker or Docker in between: give it a camera's address and login, and it finds the streams,
-the snapshot URL and the motion events over ONVIF.
+the snapshot URL and the motion events over ONVIF. Cameras without ONVIF work from their stream
+URLs, and Xiongmai cameras (iCSee, XMEye) report motion over their own DVRIP protocol.
 
 ## Features
 
 - **Live view** in the Home app, over SRTP, with audio. It starts from the prebuffer when there is
   one, so the picture appears at once.
-- **Snapshots** for the Home app's tiles and notifications.
-- **Motion sensor**, driven by the camera's own ONVIF motion events.
+- **Snapshots** for the Home app's tiles and notifications: from the camera's snapshot URL, or
+  taken from the video when it has none.
+- **Motion sensor**, driven by the camera's own motion events: ONVIF, or DVRIP for Xiongmai
+  cameras, held on for a configurable time after the last one.
 - **HomeKit Secure Video**: the last few seconds are kept in a prebuffer, and a recording sends
   that and what follows to the home hub, encoded the way the hub asks.
 - **Camera on/off** from the Home app: turning the camera off ends live views and recordings and
@@ -25,8 +28,8 @@ Stream) is the bridge's own; ffmpeg does the media.
 
 ## Requirements
 
-- A camera with ONVIF (Profile S for streams, events for motion), sending H.264 or H.265. Anything ffmpeg can read works
-  too, with the stream URLs set by hand.
+- A camera sending H.264 or H.265: with ONVIF (Profile S for streams, events for motion), or
+  any stream ffmpeg can read, with its URLs in the config and motion over DVRIP or none.
 - `ffmpeg` with libx264 and AAC, or with VAAPI for an Intel GPU.
 - A home hub (an Apple TV or HomePod) for HomeKit Secure Video and for viewing away from home.
 

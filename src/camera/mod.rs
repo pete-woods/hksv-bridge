@@ -13,9 +13,40 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, Events};
+use crate::dvrip;
 use crate::motion;
 use crate::onvif::{self, DeviceInfo, Profile};
 use crate::redact;
+
+/// Why a camera's session ended.
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error(transparent)]
+    Onvif(#[from] onvif::Error),
+    #[error(transparent)]
+    Dvrip(#[from] dvrip::Error),
+}
+
+impl Error {
+    fn is_unauthorized(&self) -> bool {
+        match self {
+            Error::Onvif(e) => e.is_unauthorized(),
+            Error::Dvrip(e) => e.is_unauthorized(),
+        }
+    }
+
+    /// Where to look when the login is refused.
+    fn login_hint(&self) -> &'static str {
+        match self {
+            Error::Onvif(_) => {
+                "camera refused the login; check username and password (for Hikvision, the ONVIF user)"
+            }
+            Error::Dvrip(_) => {
+                "camera refused the DVRIP login; check username and password (the camera's own login, as in its app)"
+            }
+        }
+    }
+}
 
 /// Where to get a camera's media from. URLs carry the camera's login, so log them only through
 /// `redact::url`.
@@ -95,15 +126,20 @@ async fn run(
             };
             let (client, found) = tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
-                r = connect => r?,
+                r = connect => r.map_err(Error::from)?,
             };
             log_sources(&config.id, &found);
             sources.send_replace(Some(Arc::new(found)));
             backoff.reset();
             match (config.events, &client) {
                 (Events::Onvif, Some(client)) => {
-                    follow_events(&config, client, &motion, &mut backoff, &shutdown).await
+                    follow_events(&config, client, &motion, &mut backoff, &shutdown)
+                        .await
+                        .map_err(Error::from)
                 }
+                (Events::Dvrip, _) => follow_dvrip(&config, &motion, &mut backoff, &shutdown)
+                    .await
+                    .map_err(Error::from),
                 // The config refuses ONVIF events without ONVIF.
                 (Events::Onvif, None) | (Events::None, _) => {
                     shutdown.cancelled().await;
@@ -114,7 +150,7 @@ async fn run(
         if let Err(e) = session.await {
             let wait = backoff.next();
             if e.is_unauthorized() {
-                tracing::error!(camera = %config.id, error = %crate::chain(&e), "camera refused the login; check username and password (for Hikvision, the ONVIF user)");
+                tracing::error!(camera = %config.id, error = %crate::chain(&e), retry_in = ?wait, "{}", e.login_hint());
             } else {
                 tracing::warn!(camera = %config.id, error = %crate::chain(&e), retry_in = ?wait, "camera unavailable");
             }
@@ -159,6 +195,48 @@ async fn follow_events(
             }
         }
     }
+}
+
+/// Follows the camera's DVRIP alarms until the connection fails. Motion it reported ends with
+/// the connection, as no stop can follow.
+async fn follow_dvrip(
+    config: &config::Camera,
+    motion: &motion::Reporter,
+    backoff: &mut Backoff,
+    shutdown: &CancellationToken,
+) -> dvrip::Result<()> {
+    let addr = format!("{}:{}", config.host(), config.dvrip_port);
+    let mut conn = tokio::select! {
+        () = shutdown.cancelled() => return Ok(()),
+        r = dvrip::Connection::connect(&addr, &config.username, &config.password) => r?,
+    };
+    tracing::info!(camera = %config.id, "subscribed to DVRIP alarms");
+    backoff.reset();
+    let mut active = std::collections::BTreeSet::new();
+    let result = loop {
+        let alarm = tokio::select! {
+            () = shutdown.cancelled() => break Ok(()),
+            r = conn.next_alarm() => r,
+        };
+        match alarm {
+            Ok(alarm) => {
+                tracing::trace!(camera = %config.id, event = %alarm.event, active = alarm.active, "alarm");
+                if alarm.is_motion() {
+                    motion.report(&alarm.event, alarm.active);
+                    if alarm.active {
+                        active.insert(alarm.event);
+                    } else {
+                        active.remove(&alarm.event);
+                    }
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    for event in active {
+        motion.report(&event, false);
+    }
+    result
 }
 
 /// Finds the main and sub streams and the snapshot URL, from ONVIF unless the config overrides
@@ -311,6 +389,7 @@ mod tests {
             onvif: true,
             streams: config::Streams::default(),
             events: Events::Onvif,
+            dvrip_port: 34567,
             motion_hold: Duration::from_secs(10),
         };
         expect_that!(

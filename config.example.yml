@@ -32,7 +32,7 @@ cameras:
       # The name HomeKit shows. Defaults to the id in title case.
       # name: Front
       # port: 51830
-      # Where motion events come from: onvif (default) or none.
+      # Where motion events come from: onvif (default), dvrip (Xiongmai cameras), or none.
       # events: onvif
       # Seconds MotionDetected stays on after the last motion event.
       # motion_hold: 10
@@ -45,3 +45,17 @@ cameras:
       #   sub: rtsp://10.1.1.4:554/Streaming/Channels/102
       #   snapshot: http://10.1.1.4/onvif-http/snapshot?Profile_1
       #   (Without a snapshot URL, snapshots are taken from the video.)
+
+  # A Xiongmai camera (iCSee, XMEye and other brands): no ONVIF, so the streams are given, and
+  # motion comes from the camera's own alarms over DVRIP. Snapshots are taken from the video.
+  # - garden:
+  #     address: 10.1.1.5
+  #     username: admin
+  #     password: change-me
+  #     onvif: false
+  #     events: dvrip
+  #     # The DVRIP port, 34567 unless the camera was changed.
+  #     # dvrip_port: 34567
+  #     streams:
+  #       main: rtsp://10.1.1.5:554/user=admin&password=change-me&channel=1&stream=0.sdp?real_stream
+  #       sub: rtsp://10.1.1.5:554/user=admin&password=change-me&channel=1&stream=1.sdp?real_stream

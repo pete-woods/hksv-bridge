@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod client;
 pub mod config;
+pub mod dvrip;
 pub mod hap;
 pub mod hds;
 pub mod media;

@@ -111,11 +111,32 @@ pub struct Camera {
     /// Overrides for what ONVIF would discover, or, without ONVIF, the streams themselves.
     pub streams: Streams,
     pub events: Events,
+    /// The DVRIP port, for `events: dvrip`.
+    pub dvrip_port: u16,
     /// How long `MotionDetected` stays on after the camera's last motion event.
     pub motion_hold: Duration,
 }
 
 impl Camera {
+    /// The camera's host, from `address`, for protocols on their own ports. An IPv6 address
+    /// keeps its brackets.
+    pub fn host(&self) -> String {
+        let authority = match self.address.split_once("://") {
+            Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or(rest),
+            None => &self.address,
+        };
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+        if authority.starts_with('[') {
+            return authority
+                .split_once(']')
+                .map_or(authority.to_string(), |(h, _)| format!("{h}]"));
+        }
+        match authority.split_once(':') {
+            Some((host, port)) if !port.contains(':') => host.to_string(),
+            _ => authority.to_string(),
+        }
+    }
+
     /// The ONVIF device service URL.
     pub fn onvif_url(&self) -> String {
         if self.address.contains("://") {
@@ -149,6 +170,8 @@ pub enum Events {
     /// An ONVIF pull-point subscription.
     #[default]
     Onvif,
+    /// Alarms over DVRIP, the protocol of Xiongmai (iCSee, XMEye) cameras.
+    Dvrip,
     /// No motion events: no motion sensor, and no event-triggered recordings.
     None,
 }
@@ -312,6 +335,7 @@ struct CameraSpec {
     streams: Streams,
     /// Defaults to ONVIF's events, or none without ONVIF.
     events: Option<Events>,
+    dvrip_port: Option<u16>,
     /// Seconds.
     motion_hold: Option<u64>,
 }
@@ -351,6 +375,7 @@ fn camera(id: String, spec: CameraSpec) -> Result<Camera, Error> {
         onvif,
         streams: spec.streams,
         events,
+        dvrip_port: spec.dvrip_port.unwrap_or(crate::dvrip::DEFAULT_PORT),
         motion_hold: Duration::from_secs(spec.motion_hold.unwrap_or(10)),
     })
 }
@@ -405,6 +430,7 @@ mod tests {
         let cam = &cfg.cameras[0];
         expect_false!(cam.onvif);
         expect_that!(cam.events, eq(Events::None), "no ONVIF, so no ONVIF events");
+        expect_that!(cam.dvrip_port, eq(34567));
         expect_that!(cam.streams.main, some(eq("rtsp://h/0")));
         Ok(())
     }
@@ -484,6 +510,7 @@ mod tests {
             onvif: true,
             streams: Streams::default(),
             events: Events::Onvif,
+            dvrip_port: 34567,
             motion_hold: Duration::from_secs(10),
         };
         expect_that!(
@@ -499,6 +526,33 @@ mod tests {
         expect_that!(
             cam.onvif_url(),
             eq("http://127.0.0.1:9000/onvif/device_service")
+        );
+    }
+
+    #[gtest]
+    fn finds_the_host_in_the_address() {
+        let host = |address: &str| {
+            Camera {
+                address: address.into(),
+                ..Config::parse(
+                    "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n",
+                )
+                .map(|c| c.cameras[0].clone())
+                .expect("a config")
+            }
+            .host()
+        };
+        expect_that!(host("10.0.0.2"), eq("10.0.0.2"));
+        expect_that!(host("10.0.0.2:8899"), eq("10.0.0.2"));
+        expect_that!(
+            host("http://cam.local:8080/onvif/device_service"),
+            eq("cam.local")
+        );
+        expect_that!(host("[fd00::5]:8899"), eq("[fd00::5]"));
+        expect_that!(
+            host("fd00::5"),
+            eq("fd00::5"),
+            "a bare IPv6 address has no port"
         );
     }
 }
