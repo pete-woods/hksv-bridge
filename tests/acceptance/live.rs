@@ -124,7 +124,7 @@ async fn streams_live_video_over_srtp() -> Result<()> {
     );
     let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
 
-    select(&mut session, &doc, 1, Some((640, 360)))
+    select(&mut session, &doc, 1, Some((640, 360)), 0)
         .await
         .or_fail()?;
     let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
@@ -148,7 +148,7 @@ async fn streams_live_video_over_srtp() -> Result<()> {
     );
     expect_that!(camera.calls("sub.ts"), eq(0));
 
-    select(&mut session, &doc, 0, None).await.or_fail()?;
+    select(&mut session, &doc, 0, None, 0).await.or_fail()?;
     expect_true!(
         camera.wait_for_viewers(0, Duration::from_secs(10)).await,
         "ending the stream stops reading the camera"
@@ -182,13 +182,18 @@ async fn streams_small_sizes_from_the_sub_stream() -> Result<()> {
     let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
     let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
 
-    select(&mut session, &doc, 1, Some((320, 180)))
+    select(&mut session, &doc, 1, Some((320, 180)), 2)
         .await
         .or_fail()?;
     let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
         .await
         .or_fail()?;
     expect_that!(seen.nal_types, contains(eq(&NAL_IDR)));
+    expect_that!(
+        seen.sps.get(3),
+        some(eq(&40)),
+        "SPS level_idc is 4.0, as asked"
+    );
     expect_that!(camera.calls("sub.ts"), eq(1));
     expect_that!(camera.calls("main.ts"), eq(0));
     bridge.stop().await;
@@ -204,7 +209,7 @@ async fn stops_streams_on_shutdown() -> Result<()> {
     let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
     let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
     let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
-    select(&mut session, &doc, 1, Some((320, 180)))
+    select(&mut session, &doc, 1, Some((320, 180)), 0)
         .await
         .or_fail()?;
     receive_video(&rtp, ssrc, Duration::from_secs(20))
@@ -265,19 +270,21 @@ async fn setup_endpoints(
     tlv_value(Some(&read["characteristics"][0]["value"]))
 }
 
-/// Writes SelectedRTPStreamConfiguration with `command` (0 end, 1 start), at `size` if given.
+/// Writes SelectedRTPStreamConfiguration with `command` (0 end, 1 start), at `size` and HAP
+/// `level` (0 is 3.1, 2 is 4.0) if a size is given.
 async fn select(
     session: &mut Session,
     doc: &Value,
     command: u8,
     size: Option<(u16, u16)>,
+    level: u8,
 ) -> anyhow::Result<()> {
     let selected = iid(doc, STREAM_MANAGEMENT, SELECTED)
         .ok_or(anyhow::anyhow!("no SelectedRTPStreamConfiguration"))?;
     let control = tlv(&[(1, &SESSION), (2, &[command])]);
     let mut items = vec![(1u8, control)];
     if let Some((w, h)) = size {
-        let codec = tlv(&[(1, &[1]), (2, &[0]), (3, &[0])]);
+        let codec = tlv(&[(1, &[1]), (2, &[level]), (3, &[0])]);
         let attrs = tlv(&[(1, &w.to_le_bytes()), (2, &h.to_le_bytes()), (3, &[15])]);
         let rtp = tlv(&[
             (1, &[PAYLOAD_TYPE]),

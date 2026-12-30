@@ -50,7 +50,9 @@ impl Level {
         match self {
             Level::L3_1 => "3.1",
             Level::L3_2 => "3.2",
-            Level::L4 => "4.0",
+            // Not "4.0": h264_vaapi knows levels by name, has no "4.0", and takes it as level 4
+            // (`level_idc` 4), which the driver rejects. "4" works for libx264 too.
+            Level::L4 => "4",
         }
     }
 }
@@ -214,7 +216,8 @@ pub async fn run(
             }
             line = next_line(&mut lines) => match line {
                 Some(line) => {
-                    tracing::debug!(camera, job, "ffmpeg: {}", redact::text(&line, secrets));
+                    // ffmpeg runs with `-loglevel warning`: whatever it says is a warning or worse.
+                    tracing::warn!(camera, job, "ffmpeg: {}", redact::text(&line, secrets));
                 }
                 None => {
                     lines = None;
