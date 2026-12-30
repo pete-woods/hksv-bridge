@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 
 use super::fake_camera::{self, FakeCamera};
 
@@ -54,6 +55,8 @@ pub struct Bridge {
     config: Config,
     child: Child,
     logs: Logs,
+    /// The tasks reading stdout and stderr, which end when the bridge closes them.
+    readers: JoinSet<()>,
 }
 
 impl Bridge {
@@ -77,12 +80,14 @@ impl Bridge {
             .kill_on_drop(true);
         let mut child = cmd.spawn().expect("start hksv-bridge");
         let logs = Logs::default();
-        logs.follow(child.stdout.take().expect("stdout"));
-        logs.follow(child.stderr.take().expect("stderr"));
+        let mut readers = JoinSet::new();
+        readers.spawn(logs.clone().follow(child.stdout.take().expect("stdout")));
+        readers.spawn(logs.clone().follow(child.stderr.take().expect("stderr")));
         Self {
             config,
             child,
             logs,
+            readers,
         }
     }
 
@@ -134,18 +139,29 @@ impl Bridge {
                 libc::kill(pid as i32, libc::SIGTERM);
             }
         }
-        tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
             .await
             .expect("bridge did not stop within 10s of SIGTERM")
-            .expect("wait for bridge")
+            .expect("wait for bridge");
+        self.read_to_end().await;
+        status
     }
 
     /// Waits for the bridge to exit on its own.
     pub async fn exit(mut self) -> ExitStatus {
-        tokio::time::timeout(Duration::from_secs(20), self.child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(20), self.child.wait())
             .await
             .expect("bridge did not exit")
-            .expect("wait for bridge")
+            .expect("wait for bridge");
+        self.read_to_end().await;
+        status
+    }
+
+    /// Waits for the last of the bridge's output to reach the logs: its process can be seen to
+    /// exit before the readers have taken in what it wrote.
+    async fn read_to_end(&mut self) {
+        let all = async { while self.readers.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_secs(5), all).await;
     }
 }
 
@@ -180,16 +196,14 @@ impl Logs {
         }
     }
 
-    fn follow(&self, out: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
-        let logs = self.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("bridge| {line}");
-                logs.lines.lock().expect("logs lock").push(line);
-                logs.changed.notify_waiters();
-            }
-        });
+    /// Takes in the lines of `out` until it closes.
+    async fn follow(self, out: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
+        let mut lines = BufReader::new(out).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("bridge| {line}");
+            self.lines.lock().expect("logs lock").push(line);
+            self.changed.notify_waiters();
+        }
     }
 }
 
