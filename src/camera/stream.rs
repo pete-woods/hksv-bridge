@@ -441,35 +441,31 @@ impl Rtcp {
 
 /// The SupportedVideoStreamConfiguration value: H.264 at every offered size.
 pub fn supported_video() -> Value {
-    let mut codec_params = Writer::new();
-    for profile in [0, 1, 2] {
-        codec_params = codec_params.u8(1, profile);
-    }
-    for level in [0, 1, 2] {
-        codec_params = codec_params.u8(2, level);
-    }
-    codec_params = codec_params.u8(3, 0);
-    let mut config = Writer::new().u8(1, 0).tlv(2, codec_params);
-    for (w, h) in RESOLUTIONS {
-        config = config.tlv(3, Writer::new().u16(1, w).u16(2, h).u8(3, 30));
-    }
+    let codec_params = list(Writer::new(), 1, [0u8, 1, 2].map(|profile| vec![profile]));
+    let codec_params = list(codec_params, 2, [0u8, 1, 2].map(|level| vec![level])).u8(3, 0);
+    let attributes = RESOLUTIONS.map(|(w, h)| Writer::new().u16(1, w).u16(2, h).u8(3, 30).finish());
+    let config = list(Writer::new().u8(1, 0).tlv(2, codec_params), 3, attributes);
     b64(Writer::new().tlv(1, config).finish())
 }
 
+/// Adds `values` as the entries of a list of `kind`, with separators between them: Apple reads
+/// consecutive items of one type as a single value split into pieces.
+fn list(mut w: Writer, kind: u8, values: impl IntoIterator<Item = Vec<u8>>) -> Writer {
+    for (i, value) in values.into_iter().enumerate() {
+        if i > 0 {
+            w = w.separator();
+        }
+        w = w.bytes(kind, &value);
+    }
+    w
+}
+
 /// The SupportedAudioStreamConfiguration value. HomeKit insists on one; the bridge sends no
-/// audio yet, so it offers Opus, mono, at 16 and 24 kHz.
+/// audio yet, so it offers Opus, mono, at 16 kHz.
 pub fn supported_audio() -> Value {
-    let opus = |rate| {
-        Writer::new()
-            .u8(1, 3)
-            .tlv(2, Writer::new().u8(1, 1).u8(2, 0).u8(3, rate))
-    };
-    b64(Writer::new()
-        .tlv(1, opus(1))
-        .separator()
-        .tlv(1, opus(2))
-        .u8(2, 0)
-        .finish())
+    let params = Writer::new().u8(1, 1).u8(2, 0).u8(3, 1);
+    let opus = Writer::new().u8(1, 3).tlv(2, params);
+    b64(Writer::new().tlv(1, opus).u8(2, 0).finish())
 }
 
 /// The SupportedRTPConfiguration value: AES_CM_128_HMAC_SHA1_80 only.

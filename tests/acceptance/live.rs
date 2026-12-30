@@ -45,6 +45,17 @@ async fn offers_h264_live_streams() -> Result<()> {
         some(eq(&vec![0u8])),
         "codec is H.264"
     );
+    let params = controller::parse(&controller::get(&config, 2).or_fail()?).or_fail()?;
+    let profiles: Vec<&Vec<u8>> = params
+        .iter()
+        .filter(|(k, _)| *k == 1)
+        .map(|(_, v)| v)
+        .collect();
+    expect_that!(
+        profiles,
+        elements_are![eq(&&vec![0u8]), eq(&&vec![1u8]), eq(&&vec![2u8])],
+        "Baseline, Main and High, each its own entry of the list"
+    );
     let sizes: Vec<(u16, u16)> = config
         .iter()
         .filter(|(kind, _)| *kind == 3)

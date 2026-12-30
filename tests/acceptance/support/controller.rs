@@ -474,9 +474,10 @@ pub fn tlv(items: &[(u8, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// Parses TLV8 as Apple's controllers do: consecutive items of the same type are one value, split
+/// into pieces, whatever their lengths. Entries of a list must have a separator between them.
 pub fn parse(mut data: &[u8]) -> anyhow::Result<Vec<(u8, Vec<u8>)>> {
     let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut last_full = false;
     while !data.is_empty() {
         if data.len() < 2 {
             bail!("truncated TLV");
@@ -484,10 +485,9 @@ pub fn parse(mut data: &[u8]) -> anyhow::Result<Vec<(u8, Vec<u8>)>> {
         let (kind, len) = (data[0], usize::from(data[1]));
         let value = data.get(2..2 + len).context("truncated TLV value")?;
         match out.last_mut() {
-            Some((k, v)) if last_full && *k == kind => v.extend_from_slice(value),
+            Some((k, v)) if *k == kind => v.extend_from_slice(value),
             _ => out.push((kind, value.to_vec())),
         }
-        last_full = len == 255;
         data = &data[2 + len..];
     }
     Ok(out)
