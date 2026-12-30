@@ -378,6 +378,30 @@ impl Database {
             .find(|c| c.iid == iid)
     }
 
+    /// The fields `GET /characteristics` adds for its `type`, `perms` and `meta` flags.
+    pub fn describe(&self, iid: u64, kind: bool, perms: bool, meta: bool) -> Option<Value> {
+        let c = self.characteristic(iid)?;
+        let mut out = json!({});
+        if kind {
+            out["type"] = json!(c.kind);
+        }
+        if perms {
+            out["perms"] = json!(c.perms.list());
+        }
+        if meta {
+            out["format"] = json!(c.format.as_str());
+            for (k, v) in &c.meta {
+                out[*k] = v.clone();
+            }
+        }
+        Some(out)
+    }
+
+    /// The characteristic's format, if there is one at `iid`.
+    pub fn format(&self, iid: u64) -> Option<Format> {
+        self.characteristic(iid).map(|c| c.format)
+    }
+
     pub fn has_events(&self, iid: u64) -> Result<(), Status> {
         let c = self.characteristic(iid).ok_or(Status::NotFound)?;
         if c.perms.events {

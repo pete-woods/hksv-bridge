@@ -37,6 +37,37 @@ async fn pairs_and_describes_the_camera() -> Result<()> {
     Ok(())
 }
 
+/// Home hubs read characteristics with `type`, `perms` and `meta`, and expect them answered.
+#[gtest]
+#[tokio::test]
+async fn reads_characteristics_with_their_descriptions() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;
+    let controller = Controller::new("controller-1");
+    let paired = controller
+        .pair(bridge.hap_addr().await, CODE)
+        .await
+        .or_fail()?;
+    let mut session = controller.connect(&paired).await.or_fail()?;
+    let doc = session.get_json("/accessories").await.or_fail()?;
+    let name = crate::support::accessories::iid(&doc, "3E", "23").or_fail()?;
+
+    let read = session
+        .get_json(&format!(
+            "/characteristics?id=1.{name}&meta=1&perms=1&type=1&ev=1"
+        ))
+        .await
+        .or_fail()?;
+    let item = &read["characteristics"][0];
+    expect_that!(item["value"], eq(&json!("Front")));
+    expect_that!(item["type"], eq(&json!("23")));
+    expect_that!(item["perms"], eq(&json!(["pr"])));
+    expect_that!(item["format"], eq(&json!("string")));
+    expect_that!(item["ev"], eq(&json!(false)));
+    bridge.stop().await;
+    Ok(())
+}
+
 /// Apple devices try the IPv6 addresses mDNS advertises before IPv4.
 #[gtest]
 #[tokio::test]

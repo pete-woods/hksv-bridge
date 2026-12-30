@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::accessory::{BoxFuture, Context, Database, Status};
+use super::accessory::{BoxFuture, Context, Database, Format, Status};
 use super::crypto::{self, counter_nonce};
 use super::pairing::{
     self, Identity, PairSetup, PairVerify, PairingsOutcome, SetupOutcome, VerifyOutcome,
@@ -365,7 +365,7 @@ async fn connection(
             () = close.cancelled() => return Ok(()),
             req = reader.next() => {
                 let Some(req) = req? else { return Ok(()) };
-                tracing::trace!(accessory = %acc.id, method = %req.method, path = %req.path, "request");
+                tracing::trace!(accessory = %acc.id, method = %req.method, path = %req.path, query = %req.query, "request");
                 let (resp, after) = handle(&req, &mut session, &acc).await;
                 writer.respond(&resp).await?;
                 match after {
@@ -515,7 +515,9 @@ async fn get_characteristics(
     let Some(ids) = params.get("id") else {
         return Response::hap_status(400, Status::InvalidValue as i32);
     };
-    let want_ev = params.get("ev") == Some(&"1");
+    let flag = |name| params.get(name) == Some(&"1");
+    let (want_ev, want_type, want_perms, want_meta) =
+        (flag("ev"), flag("type"), flag("perms"), flag("meta"));
     let mut out = Vec::new();
     let mut failed = false;
     for id in ids.split(',') {
@@ -537,6 +539,13 @@ async fn get_characteristics(
                 item["value"] = v;
                 if want_ev {
                     item["ev"] = json!(session.events.contains(&iid));
+                }
+                if let Some(Value::Object(fields)) =
+                    acc.db.describe(iid, want_type, want_perms, want_meta)
+                {
+                    for (k, v) in fields {
+                        item[k] = v;
+                    }
                 }
             }
             Err(s) => {
@@ -599,13 +608,18 @@ async fn put_characteristics(
         {
             result = acc.db.write(iid, v.clone(), ctx).await;
         }
-        // Values stay out of the log: some carry keys, such as SetupEndpoints' SRTP key.
+        // TLV8 values stay out of the log: some carry keys, such as SetupEndpoints' SRTP key.
+        let logged = match (item.get("value"), acc.db.format(iid)) {
+            (None, _) => "-".to_string(),
+            (Some(_), Some(Format::Tlv8)) => "<tlv8>".to_string(),
+            (Some(v), _) => v.to_string(),
+        };
         tracing::trace!(
             accessory = %acc.id,
             aid,
             iid,
             ev = ?item.get("ev"),
-            write = item.get("value").is_some(),
+            value = %logged,
             status = ?result.as_ref().err(),
             "write"
         );
