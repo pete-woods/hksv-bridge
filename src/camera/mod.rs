@@ -80,6 +80,9 @@ async fn run(
     while !shutdown.is_cancelled() {
         let session = async {
             let connect = async {
+                if !config.onvif {
+                    return Ok((None, configured(&config)));
+                }
                 let client = onvif::Client::connect(
                     http.clone(),
                     &config.onvif_url(),
@@ -88,7 +91,7 @@ async fn run(
                 )
                 .await?;
                 let found = discover(&client, &config).await?;
-                Ok::<_, onvif::Error>((client, found))
+                Ok::<_, onvif::Error>((Some(client), found))
             };
             let (client, found) = tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
@@ -97,11 +100,12 @@ async fn run(
             log_sources(&config.id, &found);
             sources.send_replace(Some(Arc::new(found)));
             backoff.reset();
-            match config.events {
-                Events::Onvif => {
-                    follow_events(&config, &client, &motion, &mut backoff, &shutdown).await
+            match (config.events, &client) {
+                (Events::Onvif, Some(client)) => {
+                    follow_events(&config, client, &motion, &mut backoff, &shutdown).await
                 }
-                Events::None => {
+                // The config refuses ONVIF events without ONVIF.
+                (Events::Onvif, None) | (Events::None, _) => {
                     shutdown.cancelled().await;
                     Ok(())
                 }
@@ -223,6 +227,25 @@ pub async fn discover(client: &onvif::Client, config: &config::Camera) -> onvif:
     })
 }
 
+/// The streams of a camera without ONVIF, from its config. Their size and frame rate are not
+/// known: live view then uses the main stream for every size, and no frame rate is capped.
+fn configured(config: &config::Camera) -> Sources {
+    let stream = |url: &str| Stream {
+        url: with_login(url, config),
+        width: 0,
+        height: 0,
+        fps: None,
+        codec: String::new(),
+        audio: None,
+    };
+    Sources {
+        info: DeviceInfo::default(),
+        main: stream(config.streams.main.as_deref().unwrap_or_default()),
+        sub: config.streams.sub.as_deref().map(stream),
+        snapshot: config.streams.snapshot.clone(),
+    }
+}
+
 /// Adds the camera's login to an RTSP URL that lacks one. HTTP URLs are left alone: they
 /// authenticate with Digest instead.
 fn with_login(url: &str, config: &config::Camera) -> String {
@@ -245,7 +268,7 @@ fn log_sources(id: &str, s: &Sources) {
         camera = %id,
         model = %s.info.model,
         main = %redact::url(&s.main.url),
-        main_size = %format!("{}x{}", s.main.width, s.main.height),
+        main_size = %if s.main.width == 0 { "unknown".to_string() } else { format!("{}x{}", s.main.width, s.main.height) },
         sub = %s.sub.as_ref().map(|s| redact::url(&s.url)).unwrap_or_default(),
         snapshot = %s.snapshot.as_deref().map(redact::url).unwrap_or_default(),
         "discovered streams"
@@ -285,6 +308,7 @@ mod tests {
             username: "admin".into(),
             password: config::Secret::new("p@ss:word"),
             port: None,
+            onvif: true,
             streams: config::Streams::default(),
             events: Events::Onvif,
             motion_hold: Duration::from_secs(10),

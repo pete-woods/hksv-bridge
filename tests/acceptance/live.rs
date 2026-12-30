@@ -175,6 +175,42 @@ async fn streams_live_video_over_srtp() -> Result<()> {
 
 #[gtest]
 #[tokio::test]
+async fn streams_from_a_camera_without_onvif() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let extra = format!(
+        "      onvif: false\n      streams:\n        main: {}\n        sub: {}\n",
+        camera.url("/main.ts"),
+        camera.url("/sub.ts")
+    );
+    let bridge = Config::for_camera(&camera, PASSWORD, &extra).start().await;
+    let discovered = bridge.wait_for_log("discovered streams").await;
+    expect_that!(discovered, contains_substring("main_size=unknown"));
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+
+    select(&mut session, &doc, 1, Some((320, 180)), 0)
+        .await
+        .or_fail()?;
+    let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(seen.nal_types, contains(eq(&NAL_IDR)));
+    expect_that!(
+        camera.calls("main.ts"),
+        eq(1),
+        "the sub stream's size is unknown, so the main stream serves every size"
+    );
+    for action in ["GetServices", "GetDeviceInformation", "GetProfiles"] {
+        expect_that!(camera.calls(action), eq(0), "no ONVIF {action}");
+    }
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
 async fn streams_small_sizes_from_the_sub_stream() -> Result<()> {
     let camera = FakeCamera::start().await;
     let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;

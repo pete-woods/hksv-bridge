@@ -99,13 +99,16 @@ pub struct Camera {
     pub id: String,
     /// The name HomeKit shows.
     pub name: String,
-    /// The camera's ONVIF endpoint: `host`, `host:port` or an `http(s)://` URL.
+    /// The camera's ONVIF endpoint: `host`, `host:port` or an `http(s)://` URL. Without ONVIF,
+    /// its host.
     pub address: String,
     pub username: String,
     pub password: Secret,
     /// The HAP port; defaults to `base_port` + the camera's position.
     pub port: Option<u16>,
-    /// Overrides for what ONVIF would discover.
+    /// Whether the camera speaks ONVIF. Without it, the streams come from `streams` alone.
+    pub onvif: bool,
+    /// Overrides for what ONVIF would discover, or, without ONVIF, the streams themselves.
     pub streams: Streams,
     pub events: Events,
     /// How long `MotionDetected` stays on after the camera's last motion event.
@@ -304,10 +307,11 @@ struct CameraSpec {
     username: String,
     password: Secret,
     port: Option<u16>,
+    onvif: Option<bool>,
     #[serde(default)]
     streams: Streams,
-    #[serde(default)]
-    events: Events,
+    /// Defaults to ONVIF's events, or none without ONVIF.
+    events: Option<Events>,
     /// Seconds.
     motion_hold: Option<u64>,
 }
@@ -323,6 +327,20 @@ fn camera(id: String, spec: CameraSpec) -> Result<Camera, Error> {
         )));
     }
     let name = spec.name.unwrap_or_else(|| title_case(&id));
+    let onvif = spec.onvif.unwrap_or(true);
+    if !onvif && spec.streams.main.is_none() {
+        return Err(Error::Invalid(format!(
+            "camera {id:?} has no ONVIF, so it needs streams.main"
+        )));
+    }
+    let events = spec
+        .events
+        .unwrap_or(if onvif { Events::Onvif } else { Events::None });
+    if !onvif && events == Events::Onvif {
+        return Err(Error::Invalid(format!(
+            "camera {id:?} has no ONVIF, so it cannot have ONVIF events"
+        )));
+    }
     Ok(Camera {
         id,
         name,
@@ -330,8 +348,9 @@ fn camera(id: String, spec: CameraSpec) -> Result<Camera, Error> {
         username: spec.username,
         password: spec.password,
         port: spec.port,
+        onvif,
         streams: spec.streams,
-        events: spec.events,
+        events,
         motion_hold: Duration::from_secs(spec.motion_hold.unwrap_or(10)),
     })
 }
@@ -368,11 +387,25 @@ mod tests {
         expect_that!(cam.id, eq("front-door"));
         expect_that!(cam.name, eq("Front Door"));
         expect_that!(cam.password.expose(), eq("hunter2"));
+        expect_true!(cam.onvif);
         expect_that!(cam.events, eq(Events::Onvif));
         expect_that!(cam.onvif_url(), eq("http://10.0.0.2/onvif/device_service"));
         expect_that!(cfg.port(0), eq(51830));
         expect_that!(cfg.homekit.setup_code, none());
         expect_that!(cfg.homekit.stream_address.to_string(), eq("[::]:51900"));
+        Ok(())
+    }
+
+    #[gtest]
+    fn parses_a_camera_without_onvif() -> Result<()> {
+        let cfg = Config::parse(
+            "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      onvif: false\n      streams:\n        main: rtsp://h/0\n",
+        )
+        .or_fail()?;
+        let cam = &cfg.cameras[0];
+        expect_false!(cam.onvif);
+        expect_that!(cam.events, eq(Events::None), "no ONVIF, so no ONVIF events");
+        expect_that!(cam.streams.main, some(eq("rtsp://h/0")));
         Ok(())
     }
 
@@ -421,6 +454,14 @@ mod tests {
                 "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      colour: red\n",
                 "colour",
             ),
+            (
+                "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      onvif: false\n",
+                "needs streams.main",
+            ),
+            (
+                "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      onvif: false\n      events: onvif\n      streams:\n        main: rtsp://h/0\n",
+                "cannot have ONVIF events",
+            ),
         ];
         for (text, want) in cases {
             expect_that!(
@@ -440,6 +481,7 @@ mod tests {
             username: "u".into(),
             password: Secret::new("p"),
             port: None,
+            onvif: true,
             streams: Streams::default(),
             events: Events::Onvif,
             motion_hold: Duration::from_secs(10),
