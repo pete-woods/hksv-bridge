@@ -363,6 +363,9 @@ impl Database {
                 c.kind.hash(&mut h);
                 c.format.as_str().hash(&mut h);
                 c.perms.list().hash(&mut h);
+                // Fixed values, such as a camera's supported stream configurations, are part of
+                // what controllers cache.
+                c.value.as_ref().map(Value::to_string).hash(&mut h);
             }
         }
         h.finish().max(1)
@@ -587,6 +590,23 @@ mod tests {
         expect_that!(
             db.write(3, json!("nope"), &ctx(1)).await,
             err(eq(&Status::InvalidValue))
+        );
+    }
+
+    #[gtest]
+    fn changes_the_hash_with_fixed_values() {
+        let with = |v: &str| {
+            Database::new(vec![
+                Service::new("110")
+                    .with(Characteristic::new("114", Format::Tlv8, Perms::R).value(v)),
+            ])
+            .shape_hash()
+        };
+        expect_that!(with("AQE="), eq(with("AQE=")));
+        expect_that!(
+            with("AQE="),
+            not(eq(with("AQI="))),
+            "controllers must refetch a database whose fixed values changed"
         );
     }
 }
