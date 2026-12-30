@@ -7,4 +7,5 @@ mod support;
 mod motion;
 mod onvif;
 mod pairing;
+mod snapshot;
 mod startup;

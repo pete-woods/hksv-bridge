@@ -51,8 +51,18 @@ pub async fn run(
             .with_context(|| format!("loading pairing state for camera {}", cfg.id))?;
         store.track_database(db.shape_hash())?;
         let identity = Arc::new(hap::pairing::Identity::new(store, code.clone()));
-        let accessory =
-            hap::server::Accessory::new(cfg.name.clone(), cfg.id.clone(), identity, db, None);
+        let snapshots = camera::snapshot::Snapshots::new(cfg, http.clone(), camera.sources.clone());
+        let resource: hap::server::ResourceFn = Arc::new(move |_request| {
+            let snapshots = snapshots.clone();
+            Box::pin(async move { snapshots.get().await.map(|jpeg| jpeg.to_vec()) })
+        });
+        let accessory = hap::server::Accessory::new(
+            cfg.name.clone(),
+            cfg.id.clone(),
+            identity,
+            db,
+            Some(resource),
+        );
 
         let listener = tokio::net::TcpListener::bind((config.homekit.bind, config.port(i)))
             .await

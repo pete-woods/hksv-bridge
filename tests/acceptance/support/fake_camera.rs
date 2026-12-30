@@ -288,13 +288,69 @@ async fn pull_point(
     }
 }
 
-async fn snapshot() -> Response {
+/// The JPEG the fake camera serves as its snapshot.
+pub const SNAPSHOT: &[u8] = b"\xff\xd8\xff\xe0fake snapshot\xff\xd9";
+
+const REALM: &str = "IP Camera(FAKE)";
+const NONCE: &str = "4e6a6b324e6a4e6b4d6a51364e7a4d33";
+
+/// Serves the snapshot behind HTTP Digest authentication, as Hikvision cameras do.
+async fn snapshot(State(state): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| digest_ok(h, "GET"));
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::WWW_AUTHENTICATE,
+                format!(
+                    "Digest qop=\"auth\", realm=\"{REALM}\", nonce=\"{NONCE}\", stale=\"FALSE\""
+                ),
+            )],
+        )
+            .into_response();
+    }
+    count(&state, "snapshot");
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "image/jpeg")],
-        Bytes::from_static(b"\xff\xd8\xff\xe0fake\xff\xd9"),
+        Bytes::from_static(SNAPSHOT),
     )
         .into_response()
+}
+
+/// Checks an RFC 2617 Digest response with qop=auth.
+fn digest_ok(header: &str, method: &str) -> bool {
+    let Some(params) = header.strip_prefix("Digest ") else {
+        return false;
+    };
+    let get = |name: &str| {
+        params.split(", ").find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k.trim() == name).then(|| v.trim().trim_matches('"').to_string())
+        })
+    };
+    let (Some(user), Some(uri), Some(nc), Some(cnonce), Some(response)) = (
+        get("username"),
+        get("uri"),
+        get("nc"),
+        get("cnonce"),
+        get("response"),
+    ) else {
+        return false;
+    };
+    let md5 = |s: String| {
+        use md5::Digest as _;
+        md5::Md5::digest(s.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let ha1 = md5(format!("{user}:{REALM}:{PASSWORD}"));
+    let ha2 = md5(format!("{method}:{uri}"));
+    user == USERNAME && response == md5(format!("{ha1}:{NONCE}:{nc}:{cnonce}:auth:{ha2}"))
 }
 
 /// Checks the WS-Security `UsernameToken`: the right user, and a password digest of
