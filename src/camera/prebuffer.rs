@@ -167,9 +167,15 @@ impl Prebuffer {
         }
     }
 
+    /// Whether to keep the camera's audio: when ONVIF lists audio on the main stream, or, for a
+    /// camera without ONVIF, which says nothing about it, in case it has some.
+    fn wants_audio(&self, sources: &Sources) -> bool {
+        self.camera.audio && (!self.camera.onvif || sources.main.audio.is_some())
+    }
+
     /// Copies the camera's main stream into the prebuffer until it ends.
     async fn run(&self, sources: &Sources) -> Result<(), Error> {
-        let args = ffmpeg::prebuffer_args(&sources.main.url, self.camera.audio);
+        let args = ffmpeg::prebuffer_args(&sources.main.url, self.wants_audio(sources));
         let secrets = [self.camera.password.expose()];
         let pipes = Pipes {
             stdin: false,
