@@ -180,12 +180,13 @@ pub fn supported_camera() -> Value {
         .finish())
 }
 
-/// Supported Video Recording Configuration: H.264, Main or High, at the offered sizes.
-pub fn supported_video() -> Value {
+/// Supported Video Recording Configuration: H.264, Main or High, at the offered sizes, and at the
+/// camera's own, `native`, when its video is passed through.
+pub fn supported_video(native: Option<super::stream::Size>) -> Value {
     let params = Writer::new()
         .list(1, [1u8, 2].map(|profile| vec![profile]))
         .list(2, [0u8, 1, 2].map(|level| vec![level]));
-    let attributes = RESOLUTIONS.map(|(w, h)| Writer::new().u16(1, w).u16(2, h).u8(3, 30).finish());
+    let attributes = super::stream::sizes(&RESOLUTIONS, native);
     let codec = Writer::new().u8(1, 0).tlv(2, params).list(3, attributes);
     b64(Writer::new().tlv(1, codec).finish())
 }
@@ -423,7 +424,12 @@ impl Recorder {
         let _done = Done(&self.recording);
         conn.respond(msg, 0, Opack::dict([("status", Opack::Int(0))]))
             .await?;
-        tracing::info!(camera = %self.camera.id, stream_id, reason, width = selected.width, height = selected.height, kbps = selected.bitrate_kbps, "recording started");
+        let video = if self.passes_through() {
+            "copy"
+        } else {
+            "transcode"
+        };
+        tracing::info!(camera = %self.camera.id, stream_id, reason, width = selected.width, height = selected.height, kbps = selected.bitrate_kbps, video, "recording started");
         let started = Instant::now();
         let ended = self
             .record(conn, stream_id, &selected, settings.audio == 1, feed)
@@ -440,6 +446,19 @@ impl Recorder {
     }
 
     /// Sends the recording until the hub closes it, or it ends here. Says how it ended.
+    /// Whether recordings pass the camera's H.264 through. The hub is on the home network, so
+    /// `auto` passes every one through.
+    fn passes_through(&self) -> bool {
+        let codec = self
+            .sources
+            .borrow()
+            .as_ref()
+            .map(|s| s.main.codec.clone())
+            .unwrap_or_default();
+        self.camera.transcode != config::Transcode::Always
+            && (codec.is_empty() || codec.eq_ignore_ascii_case("h264"))
+    }
+
     async fn record(
         &self,
         conn: &mut Connection,
@@ -454,6 +473,7 @@ impl Recorder {
             .as_ref()
             .and_then(|s| s.main.fps)
             .unwrap_or(30);
+        let copy = self.passes_through();
         let job = ffmpeg::Recording {
             width: selected.width,
             height: selected.height,
@@ -462,6 +482,7 @@ impl Recorder {
             profile: selected.profile,
             level: selected.level,
             keyframe_interval: selected.keyframe_interval,
+            copy,
             audio: audio.then_some(ffmpeg::RecordingAudio {
                 sample_rate: selected.sample_rate,
                 bitrate_kbps: selected.audio_kbps.clamp(16, 64),

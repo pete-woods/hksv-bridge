@@ -171,6 +171,55 @@ async fn records_silence_from_a_camera_without_audio() -> Result<()> {
 
 #[gtest]
 #[tokio::test]
+async fn records_the_cameras_video_as_it_is() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "      transcode: never\n")
+        .start()
+        .await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    // The hub asks for less than the camera's 1280x720.
+    turn_on(&mut session, &doc, 640, 360).await.or_fail()?;
+    recording_audio(&mut session, &doc, true).await.or_fail()?;
+    bridge.wait_for_log("prebuffer full").await;
+
+    let segments = record(&mut session, &doc, &camera).await.or_fail()?;
+    expect_that!(
+        bridge.wait_for_log("recording started").await,
+        contains_substring("video=\"copy\"")
+    );
+    let probe = ffprobe(&segments).await.or_fail()?;
+    let video = &probe["streams"][0];
+    expect_that!(video["codec_name"], eq(&json!("h264")));
+    expect_that!(
+        video["profile"],
+        eq(&json!("Constrained Baseline")),
+        "the camera's own encoding, not the High the hub asked for"
+    );
+    expect_that!(
+        (&video["width"], &video["height"]),
+        eq((&json!(1280), &json!(720))),
+        "the camera's own size"
+    );
+    expect_that!(
+        probe["streams"][1]["codec_name"],
+        eq(&json!("aac")),
+        "silence, as the hub asked for audio"
+    );
+    let seconds: f64 = probe["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse().ok())
+        .or_fail()?;
+    expect_that!(
+        seconds,
+        near(4.0, 0.6),
+        "one fragment of the hub's four seconds, from the camera's one-second GOPs"
+    );
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
 async fn refuses_recordings_while_off() -> Result<()> {
     let camera = FakeCamera::start().await;
     let bridge = Config::for_camera(&camera, PASSWORD, "").start().await;

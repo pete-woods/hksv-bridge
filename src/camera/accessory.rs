@@ -8,9 +8,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::recording::{self, Settings};
-use super::stream::{self, Streaming};
+use super::stream::{self, Size, Streaming};
 use super::{Camera, Sources};
-use crate::config::Events;
+use crate::config::{self, Events};
 use crate::hap::accessory::{Characteristic, Database, Format, Perms, Service, Status};
 use crate::hap::types::{characteristic as ch, service as svc};
 use crate::hds;
@@ -48,6 +48,10 @@ pub fn database(
         c.kind = kind;
         c
     };
+    let native = Native {
+        sources: sources.clone(),
+        passthrough: camera.config.transcode != config::Transcode::Always,
+    };
     let mut services = vec![
         Service::new(svc::ACCESSORY_INFORMATION)
             .with(
@@ -73,7 +77,7 @@ pub fn database(
             )),
         Service::new(svc::PROTOCOL_INFORMATION)
             .with(Characteristic::new(ch::VERSION, Format::String, Perms::R).value("1.1.0")),
-        stream_management(streaming),
+        stream_management(streaming, native.clone()),
         // HomeKit's IP camera profile requires a microphone alongside the stream service, even
         // for a camera that sends no audio; without one the Home app never streams.
         Service::new(svc::MICROPHONE)
@@ -86,7 +90,7 @@ pub fn database(
             ),
         );
         if let Some(r) = recording {
-            services.extend(recording_services(r));
+            services.extend(recording_services(r, native));
         }
     }
     Database::new(services)
@@ -94,7 +98,7 @@ pub fn database(
 
 /// HomeKit Secure Video: Camera Recording Management, linked to the data stream it records over
 /// and the motion that triggers it; the data stream; and the camera's operating mode.
-fn recording_services(r: Recording) -> [Service; 3] {
+fn recording_services(r: Recording, native: Native) -> [Service; 3] {
     let s = &r.settings;
     let flag = |kind, v: u8| Characteristic::new(kind, Format::Uint8, Perms::RWE).value(v);
     let management = Service::new(svc::CAMERA_RECORDING_MANAGEMENT)
@@ -115,7 +119,10 @@ fn recording_services(r: Recording) -> [Service; 3] {
                 Format::Tlv8,
                 Perms::RE,
             )
-            .value(recording::supported_video()),
+            .on_read(move |_| {
+                let v = recording::supported_video(native.size());
+                async move { Ok(v) }
+            }),
         )
         .with(
             Characteristic::new(
@@ -162,7 +169,7 @@ fn recording_services(r: Recording) -> [Service; 3] {
 }
 
 /// Camera RTP Stream Management: live view.
-fn stream_management(streaming: &Arc<Streaming>) -> Service {
+fn stream_management(streaming: &Arc<Streaming>, native: Native) -> Service {
     let (status, setup, setup_write, selected, select) = (
         streaming.clone(),
         streaming.clone(),
@@ -178,7 +185,10 @@ fn stream_management(streaming: &Arc<Streaming>) -> Service {
                 Format::Tlv8,
                 Perms::R,
             )
-            .value(stream::supported_video()),
+            .on_read(move |_| {
+                let v = stream::supported_video(native.size());
+                async move { Ok(v) }
+            }),
         )
         .with(
             Characteristic::new(
@@ -246,6 +256,30 @@ pub async fn forward_motion(
 }
 
 /// HAP wants a firmware revision of the form `x[.y[.z]]`: `V5.5.82 build 190909` → `5.5.82`.
+/// The camera's own size, offered to HomeKit when its video is passed through, once discovery
+/// has found it. Home reads what is offered when the camera is added.
+#[derive(Clone)]
+struct Native {
+    sources: watch::Receiver<Option<Arc<Sources>>>,
+    passthrough: bool,
+}
+
+impl Native {
+    fn size(&self) -> Option<Size> {
+        if !self.passthrough {
+            return None;
+        }
+        let sources = self.sources.borrow();
+        let main = &sources.as_ref()?.main;
+        let h264 = main.codec.is_empty() || main.codec.eq_ignore_ascii_case("h264");
+        (h264 && main.width > 0 && main.height > 0).then(|| Size {
+            width: u16::try_from(main.width).unwrap_or(u16::MAX),
+            height: u16::try_from(main.height).unwrap_or(u16::MAX),
+            fps: main.fps.map_or(30, |f| u8::try_from(f).unwrap_or(30)),
+        })
+    }
+}
+
 fn firmware(reported: &str) -> String {
     let start = reported
         .find(|c: char| c.is_ascii_digit())

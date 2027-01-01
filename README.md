@@ -23,7 +23,8 @@ URLs, and Xiongmai cameras (iCSee, XMEye) report motion over their own DVRIP pro
   refuses snapshots.
 - **Many cameras**, each with its own pairing, port and identity.
 - **Hardware encoding** with Intel VAAPI (Quick Sync), or libx264 in software; or, with
-  `transcode`, the camera's own H.264 passed through to live view, untouched (experimental).
+  `transcode`, the camera's own H.264 passed through to live view and recordings, untouched
+  (experimental).
 - A **Nix flake** with a package and a hardened NixOS module.
 
 The HomeKit side (pairing, the encrypted sessions, the accessory database, mDNS, the HomeKit Data

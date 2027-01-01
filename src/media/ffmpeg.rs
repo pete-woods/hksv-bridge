@@ -102,6 +102,9 @@ pub struct Recording {
     pub level: Level,
     /// How often a keyframe starts a new fragment.
     pub keyframe_interval: std::time::Duration,
+    /// The camera's video copied as it is: fragments start at its own keyframes, the first
+    /// after each `keyframe_interval`, and the size and encoding above go unused.
+    pub copy: bool,
     /// AAC-LC, if HomeKit asked for audio.
     pub audio: Option<RecordingAudio>,
 }
@@ -251,7 +254,9 @@ pub fn snapshot_args(input: &Input) -> Vec<String> {
 pub fn recording_args(hwaccel: HwAccel, r: &Recording) -> Vec<String> {
     // Not `-nostdin`: stdin is the input.
     let mut a = quiet(false);
-    a.extend(decode_flags(hwaccel));
+    if !r.copy {
+        a.extend(decode_flags(hwaccel));
+    }
     a.extend(["-f", "mp4", "-i", "pipe:0"].map(String::from));
     let silent = r.audio.filter(|audio| !audio.from_camera);
     if let Some(audio) = silent {
@@ -268,15 +273,26 @@ pub fn recording_args(hwaccel: HwAccel, r: &Recording) -> Vec<String> {
         Some(_) => a.extend(["-map", "1:a:0"].map(String::from)),
         None => {}
     }
-    a.extend(encode(hwaccel, r.width, r.height, Fit::Exact, r.profile));
-    let fps = r.fps.max(1);
     let keyframe_secs = r.keyframe_interval.as_secs_f64().max(0.5);
-    let gop = (f64::from(fps) * keyframe_secs).round().max(1.0) as u32;
-    a.extend(rate(r.level, fps, gop, r.bitrate_kbps.max(100)));
-    a.extend([
-        "-force_key_frames".into(),
-        format!("expr:gte(t,n_forced*{keyframe_secs})"),
-    ]);
+    if r.copy {
+        a.extend([
+            "-c:v".into(),
+            "copy".into(),
+            // With `frag_keyframe`, a fragment ends at the first keyframe this long after it
+            // began, not at every keyframe.
+            "-min_frag_duration".into(),
+            (r.keyframe_interval.as_micros().max(500_000)).to_string(),
+        ]);
+    } else {
+        a.extend(encode(hwaccel, r.width, r.height, Fit::Exact, r.profile));
+        let fps = r.fps.max(1);
+        let gop = (f64::from(fps) * keyframe_secs).round().max(1.0) as u32;
+        a.extend(rate(r.level, fps, gop, r.bitrate_kbps.max(100)));
+        a.extend([
+            "-force_key_frames".into(),
+            format!("expr:gte(t,n_forced*{keyframe_secs})"),
+        ]);
+    }
     if let Some(audio) = r.audio {
         a.extend([
             "-c:a".into(),
@@ -646,6 +662,7 @@ mod tests {
             profile: Profile::High,
             level: Level::L4,
             keyframe_interval: std::time::Duration::from_secs(4),
+            copy: false,
             audio: Some(RecordingAudio {
                 sample_rate: 16_000,
                 bitrate_kbps: 32,
@@ -703,6 +720,28 @@ mod tests {
         expect_that!(after(&silent, "-c:v"), some(eq("h264_vaapi")));
         expect_that!(after(&silent, "-vf"), some(eq("scale_vaapi=w=1920:h=1080")));
         expect_that!(after(&silent, "-c:a"), none());
+
+        let copied = recording_args(
+            HwAccel::Vaapi,
+            &Recording {
+                copy: true,
+                ..recording
+            },
+        );
+        expect_that!(after(&copied, "-c:v"), some(eq("copy")));
+        expect_that!(
+            after(&copied, "-min_frag_duration"),
+            some(eq("4000000")),
+            "a fragment from the first of the camera's keyframes after 4s"
+        );
+        expect_that!(
+            after(&copied, "-c:a"),
+            some(eq("aac")),
+            "the audio is still encoded"
+        );
+        for gone in ["-vf", "-hwaccel", "-force_key_frames", "-b:v"] {
+            expect_that!(copied, not(contains(eq(gone))), "{gone}");
+        }
     }
 
     #[gtest]

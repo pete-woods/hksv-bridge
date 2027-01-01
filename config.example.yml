@@ -44,11 +44,13 @@ cameras:
       # audio: false
       # Whether the camera's H.264 is re-encoded to what HomeKit asks for (experimental):
       #   always (default): re-encoded to the size and bitrate asked for.
-      #   auto: passed through for views of 720p and up, as Home asks for at home; re-encoded
-      #     for the small views it asks for away from home.
+      #   auto: recordings passed through, and live views of 720p and up, as Home asks for at
+      #     home; re-encoded for the small views it asks for away from home.
       #   never: passed through whatever is asked.
-      # Passed through, live view gets the camera's own size and bitrate: set the camera to
-      # H.264 with a keyframe every second or two, and turn off H.264+/Smart Codec and SVC.
+      # Passed through, HomeKit gets the camera's own size and bitrate, and the camera's size is
+      # offered beside the usual ones (re-add the camera in Home to have it seen). Set the
+      # camera to H.264 with a keyframe every second or two (recordings are cut in four-second
+      # fragments at its keyframes), and turn off H.264+/Smart Codec and SVC.
       # transcode: auto
       # Seconds MotionDetected stays on after the last motion event.
       # motion_hold: 10

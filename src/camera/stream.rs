@@ -772,6 +772,34 @@ enum Ended {
     Failed(String),
 }
 
+/// A picture size and frame rate to offer HomeKit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+}
+
+/// Video attributes for `offered` at 30fps, with `native` first if it is not among them.
+pub fn sizes(offered: &[(u16, u16)], native: Option<Size>) -> Vec<Vec<u8>> {
+    let extra = native.filter(|n| !offered.contains(&(n.width, n.height)));
+    extra
+        .into_iter()
+        .chain(offered.iter().map(|&(width, height)| Size {
+            width,
+            height,
+            fps: 30,
+        }))
+        .map(|s| {
+            Writer::new()
+                .u16(1, s.width)
+                .u16(2, s.height)
+                .u8(3, s.fps)
+                .finish()
+        })
+        .collect()
+}
+
 /// Where a stream's RTP goes.
 struct Outputs {
     video: Output,
@@ -825,13 +853,14 @@ enum SendError {
     Unsendable(#[from] rtp::Unsendable),
 }
 
-/// The SupportedVideoStreamConfiguration value: H.264 at every offered size.
-pub fn supported_video() -> Value {
+/// The SupportedVideoStreamConfiguration value: H.264 at every offered size, and at the camera's
+/// own, `native`, when its video is passed through.
+pub fn supported_video(native: Option<Size>) -> Value {
     let codec_params = Writer::new()
         .list(1, [0u8, 1, 2].map(|profile| vec![profile]))
         .list(2, [0u8, 1, 2].map(|level| vec![level]))
         .u8(3, 0);
-    let attributes = RESOLUTIONS.map(|(w, h)| Writer::new().u16(1, w).u16(2, h).u8(3, 30).finish());
+    let attributes = sizes(&RESOLUTIONS, native);
     let config = Writer::new()
         .u8(1, 0)
         .tlv(2, codec_params)
@@ -911,4 +940,51 @@ fn b64(bytes: Vec<u8>) -> Value {
 
 fn hex(id: &[u8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use super::*;
+
+    #[gtest]
+    fn offers_the_cameras_own_size_first_when_it_is_not_offered_already() {
+        let native = Size {
+            width: 2688,
+            height: 1520,
+            fps: 20,
+        };
+        let offered = [(1920, 1080), (1280, 720)];
+        let attrs = |v: Vec<Vec<u8>>| -> Vec<(u64, u64, u64)> {
+            v.iter()
+                .filter_map(|a| {
+                    let items = Items::parse(a).ok()?;
+                    Some((items.uint(1)?, items.uint(2)?, items.uint(3)?))
+                })
+                .collect()
+        };
+        expect_that!(
+            attrs(sizes(&offered, Some(native))),
+            elements_are![
+                eq(&(2688, 1520, 20)),
+                eq(&(1920, 1080, 30)),
+                eq(&(1280, 720, 30))
+            ]
+        );
+        expect_that!(
+            attrs(sizes(&offered, None)),
+            elements_are![eq(&(1920, 1080, 30)), eq(&(1280, 720, 30))]
+        );
+        let already = Size {
+            width: 1280,
+            height: 720,
+            fps: 20,
+        };
+        expect_that!(
+            attrs(sizes(&offered, Some(already))),
+            len(eq(2)),
+            "no duplicate"
+        );
+    }
 }
