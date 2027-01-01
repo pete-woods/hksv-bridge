@@ -6,7 +6,7 @@ const PASSWORD: &str = "pa55-w0rd!";
 
 fn camera_config() -> String {
     format!(
-        "homekit:\n  setup_code: 031-45-154\n  mdns: false\n  base_port: {port}\ncameras:\n  - front:\n      address: 127.0.0.1:1\n      username: admin\n      password: \"{PASSWORD}\"\n",
+        "homekit:\n  setup_code: 031-45-154\n  mdns: false\n  base_port: {port}\n  stream_address: 127.0.0.1:0\ncameras:\n  - front:\n      address: 127.0.0.1:1\n      username: admin\n      password: \"{PASSWORD}\"\n",
         port = free_port()
     )
 }
