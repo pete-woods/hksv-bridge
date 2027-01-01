@@ -132,6 +132,297 @@ fn first_sample_flags(fragment: &[u8], track: u32) -> Option<u32> {
     u32_at(body, at)
 }
 
+/// What an init segment says about its tracks: enough to read their samples.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Init {
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track {
+    pub id: u32,
+    /// `vide` or `soun`.
+    pub handler: [u8; 4],
+    /// Ticks per second of the track's times.
+    pub timescale: u32,
+    pub codec: Codec,
+    /// `trex`'s defaults, for fragments that give none of their own.
+    defaults: Defaults,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Codec {
+    H264(Avc),
+    Opus,
+    Other([u8; 4]),
+}
+
+/// An H.264 track's decoder configuration (`avcC`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Avc {
+    /// The bytes before each NAL unit in a sample, giving its length.
+    pub nal_length: usize,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Defaults {
+    duration: Option<u32>,
+    size: Option<u32>,
+    flags: Option<u32>,
+}
+
+impl Init {
+    pub fn parse(init: &[u8]) -> Self {
+        let Some(moov) = child(init, b"moov") else {
+            return Self::default();
+        };
+        let trex: Vec<(u32, Defaults)> = child(moov, b"mvex")
+            .map(|mvex| children(mvex, b"trex"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| {
+                let (_, body) = full_box(t)?;
+                // track_ID, default_sample_description_index, then the defaults.
+                Some((
+                    u32_at(body, 0)?,
+                    Defaults {
+                        duration: u32_at(body, 8),
+                        size: u32_at(body, 12),
+                        flags: u32_at(body, 16),
+                    },
+                ))
+            })
+            .collect();
+        let tracks = children(moov, b"trak")
+            .into_iter()
+            .filter_map(|trak| {
+                let tkhd = child(trak, b"tkhd")?;
+                let times = if tkhd.first() == Some(&1) { 16 } else { 8 };
+                let id = u32_at(full_box(tkhd)?.1, times)?;
+                let mdia = child(trak, b"mdia")?;
+                let handler: [u8; 4] = child(mdia, b"hdlr")?.get(8..12)?.try_into().ok()?;
+                let mdhd = child(mdia, b"mdhd")?;
+                let at = if mdhd.first() == Some(&1) { 16 } else { 8 };
+                let timescale = u32_at(full_box(mdhd)?.1, at)?;
+                let stsd = child(mdia, b"minf")
+                    .and_then(|m| child(m, b"stbl"))
+                    .and_then(|s| child(s, b"stsd"))?;
+                // Version and flags, then the entry count, then the sample entries.
+                let entries = stsd.get(8..)?;
+                let (kind, _) = box_at(entries).ok()??;
+                let entry = children(entries, &kind).into_iter().next()?;
+                let codec = match &kind {
+                    b"avc1" | b"avc3" => Codec::H264(avc(entry)?),
+                    b"Opus" => Codec::Opus,
+                    other => Codec::Other(*other),
+                };
+                let defaults = trex
+                    .iter()
+                    .find(|(t, _)| *t == id)
+                    .map(|(_, d)| *d)
+                    .unwrap_or_default();
+                Some(Track {
+                    id,
+                    handler,
+                    timescale,
+                    codec,
+                    defaults,
+                })
+            })
+            .collect();
+        Self { tracks }
+    }
+
+    pub fn track(&self, id: u32) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn video(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| &t.handler == b"vide")
+    }
+
+    pub fn audio(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| &t.handler == b"soun")
+    }
+}
+
+/// `avcC`, inside an `avc1` sample entry: after the entry's 8 bytes and the visual entry's 70.
+fn avc(entry: &[u8]) -> Option<Avc> {
+    let config = child(entry.get(78..)?, b"avcC")?;
+    let nal_length = usize::from(config.get(4)? & 0x03) + 1;
+    let mut at = 5;
+    let mut sets = |count_mask: u8| -> Option<Vec<Vec<u8>>> {
+        let count = config.get(at)? & count_mask;
+        at += 1;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let len = usize::from(u16::from_be_bytes(config.get(at..at + 2)?.try_into().ok()?));
+            out.push(config.get(at + 2..at + 2 + len)?.to_vec());
+            at += 2 + len;
+        }
+        Some(out)
+    };
+    let sps = sets(0x1f)?;
+    let pps = sets(0xff)?;
+    Some(Avc {
+        nal_length,
+        sps,
+        pps,
+    })
+}
+
+/// One sample of a fragment: a video frame, or a packet of audio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample<'a> {
+    pub track: u32,
+    /// In the track's timescale, from the start of the stream.
+    pub decode_time: u64,
+    /// Presentation time less decode time.
+    pub composition_offset: i64,
+    pub duration: u32,
+    pub keyframe: bool,
+    pub data: &'a [u8],
+}
+
+impl Sample<'_> {
+    pub fn presentation_time(&self) -> u64 {
+        self.decode_time
+            .saturating_add_signed(self.composition_offset)
+    }
+}
+
+/// The samples of a fragment, in the order they are stored. Samples whose data lies outside the
+/// fragment are left out.
+pub fn samples<'a>(fragment: &'a [u8], init: &Init) -> Vec<Sample<'a>> {
+    let mut out = Vec::new();
+    let Some((moof_at, moof)) = top_level(fragment, b"moof") else {
+        return out;
+    };
+    // Without `default-base-is-moof`, each track's data follows the one before.
+    let mut next_base = moof_at;
+    for traf in children(moof, b"traf") {
+        let Some((tf_flags, tfhd)) = child(traf, b"tfhd").and_then(full_box) else {
+            continue;
+        };
+        let Some(track) = u32_at(tfhd, 0) else {
+            continue;
+        };
+        let trex = init.track(track).map(|t| t.defaults).unwrap_or_default();
+        let mut at = 4;
+        let mut field = |bit: u32, len: usize| {
+            let here = at;
+            if tf_flags & bit != 0 {
+                at += len;
+                Some(here)
+            } else {
+                None
+            }
+        };
+        let explicit_base = field(0x1, 8);
+        let _description = field(0x2, 4);
+        let duration = field(0x8, 4)
+            .and_then(|a| u32_at(tfhd, a))
+            .or(trex.duration);
+        let size = field(0x10, 4).and_then(|a| u32_at(tfhd, a)).or(trex.size);
+        let flags = field(0x20, 4).and_then(|a| u32_at(tfhd, a)).or(trex.flags);
+        // A stream has no file offsets to count from, so an explicit base counts from the moof.
+        let base = if explicit_base.is_some() || tf_flags & 0x2_0000 != 0 {
+            moof_at
+        } else {
+            next_base
+        };
+        let mut time = child(traf, b"tfdt")
+            .and_then(|t| {
+                let (version, body) = (t.first()?, full_box(t)?.1);
+                if *version == 1 {
+                    Some(u64::from(u32_at(body, 0)?) << 32 | u64::from(u32_at(body, 4)?))
+                } else {
+                    u32_at(body, 0).map(u64::from)
+                }
+            })
+            .unwrap_or(0);
+        let mut data_at = base;
+        for trun in children(traf, b"trun") {
+            let version = trun.first().copied().unwrap_or(0);
+            let Some((r_flags, body)) = full_box(trun) else {
+                continue;
+            };
+            let Some(count) = u32_at(body, 0) else {
+                continue;
+            };
+            let mut at = 4;
+            if r_flags & 0x1 != 0 {
+                let offset = u32_at(body, at).unwrap_or(0) as i32;
+                data_at = base.saturating_add_signed(offset as isize);
+                at += 4;
+            }
+            let first_flags = if r_flags & 0x4 != 0 {
+                at += 4;
+                u32_at(body, at - 4)
+            } else {
+                None
+            };
+            for i in 0..count {
+                let mut take = |bit: u32| {
+                    if r_flags & bit != 0 {
+                        at += 4;
+                        u32_at(body, at - 4)
+                    } else {
+                        None
+                    }
+                };
+                let s_duration = take(0x100).or(duration).unwrap_or(0);
+                let s_size = take(0x200).or(size).unwrap_or(0) as usize;
+                let s_flags = take(0x400);
+                let offset = take(0x800).map_or(0, |o| {
+                    if version == 0 {
+                        i64::from(o)
+                    } else {
+                        i64::from(o as i32)
+                    }
+                });
+                let s_flags = if i == 0 {
+                    first_flags.or(s_flags)
+                } else {
+                    s_flags
+                }
+                .or(flags);
+                if let Some(data) = fragment.get(data_at..data_at + s_size) {
+                    out.push(Sample {
+                        track,
+                        decode_time: time,
+                        composition_offset: offset,
+                        duration: s_duration,
+                        // Audio says nothing of sync samples: every one is.
+                        keyframe: s_flags.is_none_or(|f| f & NON_SYNC_SAMPLE == 0),
+                        data,
+                    });
+                }
+                data_at += s_size;
+                time += u64::from(s_duration);
+            }
+        }
+        next_base = data_at;
+    }
+    out
+}
+
+/// The offset and payload of the first top-level `kind` box in `b`.
+fn top_level<'a>(b: &'a [u8], kind: &[u8; 4]) -> Option<(usize, &'a [u8])> {
+    let mut at = 0;
+    while let Ok(Some((k, size))) = box_at(&b[at..]) {
+        let whole = b.get(at..at + size)?;
+        if &k == kind {
+            let header = if u32_at(whole, 0) == Some(1) { 16 } else { 8 };
+            return Some((at, whole.get(header..)?));
+        }
+        at += size;
+    }
+    None
+}
+
 /// The payload of the first `kind` box among the boxes in `b`.
 fn child<'a>(b: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     children(b, kind).into_iter().next()
@@ -319,6 +610,103 @@ mod tests {
             })
         );
         expect_that!(tracks(b"nonsense"), eq(Tracks::default()));
+    }
+
+    /// One second of 10fps H.264 and 20ms Opus packets, as the live transcoder writes them
+    /// (`-frag_duration 20000`): ffprobe counts 10 frames of 3805 bytes, 2 of them keyframes,
+    /// and 51 packets of audio of 2156 bytes.
+    const H264_OPUS: &[u8] = include_bytes!("testdata/h264_opus.mp4");
+
+    #[gtest]
+    fn reads_the_tracks_of_an_init_segment() -> Result<()> {
+        let mut splitter = Splitter::default();
+        let segments = splitter.push(H264_OPUS).or_fail()?;
+        let init = match segments.first() {
+            Some(Segment::Init(init)) => Some(Init::parse(init)),
+            _ => None,
+        }
+        .or_fail()?;
+        let video = init.video().or_fail()?;
+        expect_that!(video.id, eq(1));
+        let avc = match &video.codec {
+            Codec::H264(avc) => Some(avc),
+            _ => None,
+        }
+        .or_fail()?;
+        expect_that!(avc.nal_length, eq(4));
+        expect_that!(
+            avc.sps,
+            elements_are![predicate(|s: &Vec<u8>| s.first() == Some(&0x67))]
+        );
+        expect_that!(
+            avc.pps,
+            elements_are![predicate(|s: &Vec<u8>| s.first() == Some(&0x68))]
+        );
+        let audio = init.audio().or_fail()?;
+        expect_that!(audio.id, eq(2));
+        expect_that!(audio.codec, eq(&Codec::Opus));
+        expect_that!(
+            audio.timescale,
+            eq(16_000),
+            "ffmpeg keeps the input's sample rate"
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn reads_every_sample_of_the_fragments() -> Result<()> {
+        let mut splitter = Splitter::default();
+        let mut segments = splitter.push(H264_OPUS).or_fail()?.into_iter();
+        let init = match segments.next() {
+            Some(Segment::Init(init)) => Some(Init::parse(&init)),
+            _ => None,
+        }
+        .or_fail()?;
+        let fragments: Vec<Vec<u8>> = segments
+            .filter_map(|s| match s {
+                Segment::Fragment(f) => Some(f),
+                Segment::Init(_) => None,
+            })
+            .collect();
+        let all: Vec<Sample> = fragments.iter().flat_map(|f| samples(f, &init)).collect();
+        let video: Vec<&Sample> = all.iter().filter(|s| s.track == 1).collect();
+        let audio: Vec<&Sample> = all.iter().filter(|s| s.track == 2).collect();
+
+        expect_that!(video.len(), eq(10));
+        expect_that!(video.iter().map(|s| s.data.len()).sum::<usize>(), eq(3805));
+        expect_that!(video.iter().filter(|s| s.keyframe).count(), eq(2));
+        expect_true!(video[0].keyframe, "the video starts with a keyframe");
+        let timescale = u64::from(init.video().or_fail()?.timescale);
+        expect_that!(
+            video
+                .iter()
+                .map(|s| s.decode_time * 10 / timescale)
+                .collect::<Vec<_>>(),
+            eq(&(0..10).collect::<Vec<u64>>()),
+            "a frame every 100ms"
+        );
+        for s in &video {
+            // Each sample is NAL units, each behind a 4-byte length.
+            let first = u32::from_be_bytes(s.data[..4].try_into().unwrap_or_default()) as usize;
+            expect_that!(
+                first + 4,
+                le(s.data.len()),
+                "a NAL unit at {}",
+                s.decode_time
+            );
+        }
+
+        expect_that!(audio.len(), eq(51));
+        expect_that!(audio.iter().map(|s| s.data.len()).sum::<usize>(), eq(2156));
+        expect_that!(
+            audio
+                .windows(2)
+                .all(|w| w[1].decode_time == w[0].decode_time + u64::from(w[0].duration)),
+            eq(true),
+            "the audio's times follow on"
+        );
+        expect_that!(audio[1].duration, eq(320), "20ms at 16 kHz");
+        Ok(())
     }
 
     #[gtest]

@@ -26,7 +26,7 @@ URLs, and Xiongmai cameras (iCSee, XMEye) report motion over their own DVRIP pro
 - A **Nix flake** with a package and a hardened NixOS module.
 
 The HomeKit side (pairing, the encrypted sessions, the accessory database, mDNS, the HomeKit Data
-Stream) is the bridge's own; ffmpeg does the media.
+Stream) is the bridge's own, and so is live view's RTP and SRTP; ffmpeg transcodes.
 
 ## Requirements
 

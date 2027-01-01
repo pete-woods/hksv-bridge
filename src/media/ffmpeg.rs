@@ -1,7 +1,6 @@
 //! Running ffmpeg: the command lines for each job, and a runner that owns the process, logs what
 //! it writes with credentials masked, and kills it when cancelled.
 
-use std::net::SocketAddr;
 use std::process::{ExitStatus, Stdio};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -56,7 +55,8 @@ impl Level {
     }
 }
 
-/// A live stream to a HomeKit controller: H.264 over SRTP.
+/// A live stream for a HomeKit controller, transcoded to H.264 in fragmented MP4 on stdout, for
+/// the bridge to send over RTP.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Live {
     pub input: Input,
@@ -66,24 +66,13 @@ pub struct Live {
     pub bitrate_kbps: u16,
     pub profile: Profile,
     pub level: Level,
-    pub payload_type: u8,
-    pub ssrc: u32,
-    pub mtu: u16,
-    /// The SRTP master key and salt, 16 and 14 bytes, concatenated.
-    pub srtp_key: Vec<u8>,
-    pub target: SocketAddr,
-    /// The camera's audio, sent beside the video, if the input has it and HomeKit asked.
+    /// The camera's audio, beside the video, if the input has it and HomeKit asked.
     pub audio: Option<LiveAudio>,
 }
 
-/// A live stream's audio: Opus over SRTP, its own stream beside the video's.
+/// A live stream's audio, as Opus.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveAudio {
-    pub payload_type: u8,
-    pub ssrc: u32,
-    /// The SRTP master key and salt for the audio, 16 and 14 bytes, concatenated.
-    pub srtp_key: Vec<u8>,
-    pub target: SocketAddr,
     pub sample_rate: u32,
     pub bitrate_kbps: u16,
     /// How much audio each packet carries.
@@ -125,7 +114,6 @@ pub struct RecordingAudio {
 
 /// The ffmpeg arguments for `live`.
 pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
-    use base64::Engine;
     let mut a = quiet(matches!(live.input, Input::Camera(_)));
     match &live.input {
         Input::Camera(url) => {
@@ -143,8 +131,11 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
             a.extend(["-ss".to_string(), format!("{:.3}", skip.as_secs_f64())]);
         }
     }
-    let skip_again = skip_option(&live.input);
-    a.extend(["-map", "0:v:0", "-an", "-sn", "-dn"].map(String::from));
+    a.extend(["-map", "0:v:0"].map(String::from));
+    if live.audio.is_some() {
+        a.extend(["-map", "0:a:0"].map(String::from));
+    }
+    a.extend(["-sn", "-dn"].map(String::from));
     a.extend(encode(
         hwaccel,
         live.width,
@@ -155,28 +146,7 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
     let fps = live.fps.max(1);
     let kbps = u32::from(live.bitrate_kbps.max(100));
     a.extend(rate(live.level, fps, u32::from(fps) * 2, kbps));
-    a.extend([
-        "-payload_type".into(),
-        live.payload_type.to_string(),
-        "-ssrc".into(),
-        // ffmpeg takes the SSRC as a signed 32-bit number.
-        (live.ssrc as i32).to_string(),
-        "-f".into(),
-        "rtp".into(),
-        "-srtp_out_suite".into(),
-        "AES_CM_128_HMAC_SHA1_80".into(),
-        "-srtp_out_params".into(),
-        base64::engine::general_purpose::STANDARD.encode(&live.srtp_key),
-        format!(
-            "srtp://{}?rtcpport={}&pkt_size={}",
-            live.target,
-            live.target.port(),
-            live.mtu
-        ),
-    ]);
     if let Some(audio) = &live.audio {
-        a.extend(skip_again);
-        a.extend(["-map", "0:a:0", "-vn", "-sn", "-dn"].map(String::from));
         a.extend([
             "-c:a".into(),
             "libopus".into(),
@@ -190,33 +160,21 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
             "1".into(),
             "-b:a".into(),
             format!("{}k", audio.bitrate_kbps.max(8)),
-            "-payload_type".into(),
-            audio.payload_type.to_string(),
-            "-ssrc".into(),
-            (audio.ssrc as i32).to_string(),
-            "-f".into(),
-            "rtp".into(),
-            "-srtp_out_suite".into(),
-            "AES_CM_128_HMAC_SHA1_80".into(),
-            "-srtp_out_params".into(),
-            base64::engine::general_purpose::STANDARD.encode(&audio.srtp_key),
-            format!(
-                "srtp://{}?rtcpport={}&pkt_size={}",
-                audio.target,
-                audio.target.port(),
-                live.mtu
-            ),
         ]);
     }
+    a.extend(live_mp4());
     a
 }
 
-/// `-ss` for an output of a stream from the prebuffer, which starts that far before now.
-fn skip_option(input: &Input) -> Vec<String> {
-    match input {
-        Input::Prebuffer { skip } => vec!["-ss".to_string(), format!("{:.3}", skip.as_secs_f64())],
-        Input::Camera(_) => Vec::new(),
-    }
+/// Fragmented MP4 for live view: a fragment every 20ms, so a frame leaves as soon as the next
+/// begins, and no waiting to interleave the audio. A fragment per frame would be a frame sooner,
+/// but breaks the audio's timestamps.
+fn live_mp4() -> Vec<String> {
+    let mut a: Vec<String> = ["-max_interleave_delta", "0", "-frag_duration", "20000"]
+        .map(String::from)
+        .to_vec();
+    a.extend(fragmented_mp4());
+    a
 }
 
 /// The ffmpeg arguments for the prebuffer: the camera's video, untouched, as fragmented MP4 on
@@ -560,11 +518,6 @@ mod tests {
             bitrate_kbps: 299,
             profile: Profile::Main,
             level: Level::L3_1,
-            payload_type: 99,
-            ssrc: 0x8000_0001,
-            mtu: 1378,
-            srtp_key: vec![0; 30],
-            target: "10.0.0.9:52000".parse().unwrap_or_else(|_| unreachable!()),
             audio: None,
         }
     }
@@ -582,10 +535,15 @@ mod tests {
         expect_that!(after(&args, "-profile:v"), some(eq("main")));
         expect_that!(after(&args, "-level:v"), some(eq("3.1")));
         expect_that!(after(&args, "-b:v"), some(eq("299k")));
-        expect_that!(after(&args, "-ssrc"), some(eq("-2147483647")));
+        expect_that!(after(&args, "-f"), some(eq("mp4")));
+        expect_that!(after(&args, "-frag_duration"), some(eq("20000")));
+        expect_that!(after(&args, "-max_interleave_delta"), some(eq("0")));
+        expect_that!(args.last().map(String::as_str), some(eq("pipe:1")));
         expect_that!(
-            args.last().map(String::as_str),
-            some(eq("srtp://10.0.0.9:52000?rtcpport=52000&pkt_size=1378"))
+            args.iter()
+                .any(|a| a.starts_with("srtp") || a == "-srtp_out_params"),
+            eq(false),
+            "the bridge sends the RTP, so ffmpeg has no keys"
         );
     }
 
@@ -596,10 +554,6 @@ mod tests {
                 skip: std::time::Duration::from_millis(600),
             },
             audio: Some(LiveAudio {
-                payload_type: 110,
-                ssrc: 7,
-                srtp_key: vec![1; 30],
-                target: "10.0.0.9:52002".parse().unwrap_or_else(|_| unreachable!()),
                 sample_rate: 16_000,
                 bitrate_kbps: 24,
                 packet_ms: 20,
@@ -607,24 +561,19 @@ mod tests {
             ..live()
         };
         let args = live_args(HwAccel::None, &live);
-        let audio = args
-            .iter()
-            .position(|a| a == "0:a:0")
-            .map_or(&args[..0], |i| &args[i - 1..]);
-        expect_that!(after(audio, "-map"), some(eq("0:a:0")));
-        expect_that!(after(audio, "-c:a"), some(eq("libopus")));
-        expect_that!(after(audio, "-ar"), some(eq("16000")));
-        expect_that!(after(audio, "-frame_duration"), some(eq("20")));
-        expect_that!(after(audio, "-payload_type"), some(eq("110")));
-        expect_that!(after(audio, "-ssrc"), some(eq("7")));
+        expect_that!(args, contains(eq("0:a:0")));
+        expect_that!(after(&args, "-c:a"), some(eq("libopus")));
+        expect_that!(after(&args, "-ar"), some(eq("16000")));
+        expect_that!(after(&args, "-frame_duration"), some(eq("20")));
         expect_that!(
             args.iter().filter(|a| *a == "-ss").count(),
-            eq(2),
-            "both outputs skip to now"
+            eq(1),
+            "one output, skipped to now"
         );
         expect_that!(
-            args.last().map(String::as_str),
-            some(eq("srtp://10.0.0.9:52002?rtcpport=52002&pkt_size=1378"))
+            args.iter().filter(|a| *a == "pipe:1").count(),
+            eq(1),
+            "video and audio together"
         );
     }
 

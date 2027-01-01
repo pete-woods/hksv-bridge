@@ -46,7 +46,7 @@ pub async fn run(
     };
 
     let http = client::http::client();
-    let (rtcp, rtcp_socket) = camera::stream::Rtcp::bind(config.homekit.stream_address)
+    let rtcp = camera::stream::Rtcp::bind(config.homekit.stream_address)
         .await
         .with_context(|| format!("listening on {} for streams", config.homekit.stream_address))?;
     // The data stream listens on the same port, over TCP.
@@ -61,7 +61,7 @@ pub async fn run(
     let mut recorders = Vec::new();
     let mut prebuffers = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(rtcp.clone().listen(rtcp_socket, shutdown.clone()));
+    tasks.spawn(rtcp.clone().listen(shutdown.clone()));
     tasks.spawn(
         data_stream
             .clone()

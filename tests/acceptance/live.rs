@@ -136,6 +136,22 @@ async fn streams_live_video_over_srtp() -> Result<()> {
         .or_fail()?;
     expect_that!(seen.nal_types, superset_of([NAL_SPS, NAL_PPS, NAL_IDR]));
     expect_that!(
+        seen.from
+            .iter()
+            .map(|p| format!("port={p}"))
+            .collect::<Vec<_>>(),
+        elements_are![
+            predicate(|p: &String| listening.contains(p.as_str()))
+                .with_description("is the advertised port", "is another port")
+        ],
+        "the video comes from the port the setup gave: {listening}"
+    );
+    expect_that!(
+        receive_report(&rtp, ssrc, Duration::from_secs(5)).await,
+        ok(anything()),
+        "RTCP sender reports for the video"
+    );
+    expect_that!(
         seen.sps.get(1),
         some(eq(&77)),
         "SPS profile_idc is Main, as asked"
@@ -490,6 +506,8 @@ async fn stops_streaming_while_the_camera_is_off() -> Result<()> {
 struct Seen {
     nal_types: BTreeSet<u8>,
     sps: Vec<u8>,
+    /// Where the packets came from.
+    from: BTreeSet<u16>,
 }
 
 /// Pairs, verifies and waits for the camera's streams to be known.
@@ -618,6 +636,7 @@ async fn receive_video(rtp: &UdpSocket, ssrc: u32, within: Duration) -> anyhow::
     let mut seen = Seen {
         nal_types: BTreeSet::new(),
         sps: Vec::new(),
+        from: BTreeSet::new(),
     };
     let mut buf = vec![0u8; 2048];
     let deadline = tokio::time::Instant::now() + within;
@@ -625,7 +644,7 @@ async fn receive_video(rtp: &UdpSocket, ssrc: u32, within: Duration) -> anyhow::
         .nal_types
         .is_superset(&BTreeSet::from([NAL_SPS, NAL_PPS, NAL_IDR]))
     {
-        let n = tokio::time::timeout_at(deadline, rtp.recv(&mut buf))
+        let (n, from) = tokio::time::timeout_at(deadline, rtp.recv_from(&mut buf))
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -636,6 +655,7 @@ async fn receive_video(rtp: &UdpSocket, ssrc: u32, within: Duration) -> anyhow::
         if srtp::is_rtcp(&buf[..n]) {
             continue;
         }
+        seen.from.insert(from.port());
         let packet = receiver.open(&buf[..n])?;
         anyhow::ensure!(
             packet.payload_type == PAYLOAD_TYPE,
@@ -689,6 +709,24 @@ async fn receive_audio(
         sizes.push(packet.payload.len());
     }
     Ok(sizes)
+}
+
+/// Waits for an RTCP sender report for `ssrc`: its header and SSRC travel in the clear.
+async fn receive_report(rtp: &UdpSocket, ssrc: u32, within: Duration) -> anyhow::Result<()> {
+    let mut buf = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let n = tokio::time::timeout_at(deadline, rtp.recv(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("no sender report within {within:?}"))??;
+        if n >= 8 && srtp::is_rtcp(&buf[..n]) && buf[1] == 200 && be32(&buf[4..8]) == ssrc {
+            return Ok(());
+        }
+    }
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
 /// Whether `rtp` goes `silence` without a packet, within `within`.

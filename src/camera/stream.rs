@@ -1,6 +1,7 @@
 //! Live view: HomeKit's Camera RTP Stream Management. A controller sets up endpoints (where to
-//! send, and the SRTP keys), then starts, reconfigures and ends streams; each stream is an ffmpeg
-//! process sending H.264 over SRTP, watched by the RTCP the controller sends back.
+//! send, and the SRTP keys), then starts, reconfigures and ends streams. For each stream an
+//! ffmpeg transcodes to H.264 (and Opus) in fragmented MP4 on a pipe, and the bridge sends it
+//! over SRTP from its stream socket, watched by the RTCP the controller sends back.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -10,6 +11,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -23,6 +25,9 @@ use crate::config;
 use crate::hap::accessory::{Context, Status};
 use crate::hap::tlv8::{Items, Writer};
 use crate::media::ffmpeg::{self, Input, Level, Live, LiveAudio, Pipes, Process, Profile};
+use crate::media::mp4::{Segment, Splitter};
+use crate::media::rtp::{self, Output};
+use crate::media::srtp::MasterKey;
 
 /// How many controllers can watch at once.
 pub const MAX_STREAMS: usize = 2;
@@ -73,7 +78,7 @@ struct State {
 struct Session {
     connection: u64,
     controller: SocketAddr,
-    srtp_key: Vec<u8>,
+    srtp_key: MasterKey,
     ssrc: u32,
     /// Where the audio goes, if the controller set it up.
     audio: Option<AudioEndpoint>,
@@ -89,7 +94,7 @@ struct Session {
 #[derive(Debug, Clone)]
 struct AudioEndpoint {
     target: SocketAddr,
-    srtp_key: Vec<u8>,
+    srtp_key: MasterKey,
     ssrc: u32,
 }
 
@@ -236,12 +241,14 @@ impl Streaming {
         if key.len() != 16 || salt.len() != 14 {
             return Err(Status::InvalidValue);
         }
-        let srtp_key = [key, salt].concat();
+        let srtp_key =
+            MasterKey::from_concatenated(&[key, salt].concat()).ok_or(Status::InvalidValue)?;
         let audio_port = address.uint(4).map(|p| p as u16);
         let audio_key = audio_srtp.as_ref().and_then(|a| {
             let (key, salt) = (a.get(2)?, a.get(3)?);
             (a.u8(1) == Some(0) && key.len() == 16 && salt.len() == 14)
-                .then(|| [key, salt].concat())
+                .then(|| MasterKey::from_concatenated(&[key, salt].concat()))
+                .flatten()
         });
 
         let local = ctx.local.ip().to_canonical();
@@ -407,6 +414,33 @@ impl Streaming {
         if let Some(earlier) = session.running.take() {
             earlier.cancel();
         }
+        let audio_output = match (&session.audio, audio) {
+            (Some(endpoint), Some(audio)) if has_audio && self.camera.audio => Some((
+                Output {
+                    target: endpoint.target,
+                    payload_type: audio.payload_type,
+                    ssrc: endpoint.ssrc,
+                    key: endpoint.srtp_key.clone(),
+                    mtu: video.mtu,
+                },
+                LiveAudio {
+                    sample_rate: audio.sample_rate,
+                    bitrate_kbps: audio.bitrate_kbps,
+                    packet_ms: audio.packet_ms,
+                },
+            )),
+            _ => None,
+        };
+        let outputs = Outputs {
+            video: Output {
+                target: session.controller,
+                payload_type: video.payload_type,
+                ssrc: session.ssrc,
+                key: session.srtp_key.clone(),
+                mtu: video.mtu,
+            },
+            audio: audio_output.as_ref().map(|(o, _)| o.clone()),
+        };
         let live = Live {
             input,
             width: video.width,
@@ -415,25 +449,7 @@ impl Streaming {
             bitrate_kbps: video.bitrate_kbps,
             profile: video.profile,
             level: video.level,
-            payload_type: video.payload_type,
-            ssrc: session.ssrc,
-            mtu: video.mtu,
-            srtp_key: session.srtp_key.clone(),
-            target: session.controller,
-            audio: match (&session.audio, audio) {
-                (Some(endpoint), Some(audio)) if has_audio && self.camera.audio => {
-                    Some(LiveAudio {
-                        payload_type: audio.payload_type,
-                        ssrc: endpoint.ssrc,
-                        srtp_key: endpoint.srtp_key.clone(),
-                        target: endpoint.target,
-                        sample_rate: audio.sample_rate,
-                        bitrate_kbps: audio.bitrate_kbps,
-                        packet_ms: audio.packet_ms,
-                    })
-                }
-                _ => None,
-            },
+            audio: audio_output.map(|(_, a)| a),
         };
         let cancel = self.shutdown.child_token();
         session.video = Some(video);
@@ -457,38 +473,30 @@ impl Streaming {
         );
         let this = self.clone();
         self.tasks.spawn(async move {
-            this.stream(id, generation, live, feed, controller, cancel)
+            this.stream(id, generation, live, outputs, feed, controller, cancel)
                 .await
         });
         Ok(None)
     }
 
     /// Runs one stream until it is cancelled, ffmpeg exits, or the controller goes quiet.
+    #[allow(clippy::too_many_arguments)]
     async fn stream(
         self: Arc<Self>,
         id: [u8; 16],
         generation: u64,
         live: Live,
+        outputs: Outputs,
         feed: Option<Feed>,
         controller: IpAddr,
         cancel: CancellationToken,
     ) {
         let args = ffmpeg::live_args(self.ffmpeg.hwaccel, &live);
-        let key = B64.encode(&live.srtp_key);
-        let audio_key = live
-            .audio
-            .as_ref()
-            .map(|a| B64.encode(&a.srtp_key))
-            .unwrap_or_default();
-        let secrets = [
-            self.camera.password.expose(),
-            key.as_str(),
-            audio_key.as_str(),
-        ];
+        let secrets = [self.camera.password.expose()];
         let ffmpeg = async {
             let pipes = Pipes {
                 stdin: feed.is_some(),
-                stdout: false,
+                stdout: true,
             };
             let mut process = Process::spawn(
                 &self.ffmpeg,
@@ -499,12 +507,16 @@ impl Streaming {
                 "live",
             )?;
             let stdin = process.stdin();
+            let stdout = process
+                .stdout()
+                .ok_or_else(|| std::io::Error::other("ffmpeg's stdout is missing"))?;
             let mut feeding = std::pin::pin!(async {
                 match (feed, stdin) {
                     (Some(feed), Some(stdin)) => prebuffer::feed(stdin, feed, cancel.clone()).await,
                     _ => std::future::pending().await,
                 }
             });
+            let mut sending = std::pin::pin!(send(stdout, &self.rtcp.socket, &outputs));
             // When the prebuffer stops, stdin closes and ffmpeg finishes.
             let mut fed = false;
             loop {
@@ -513,7 +525,12 @@ impl Streaming {
                         process.kill().await;
                         return std::io::Result::Ok(None);
                     }
-                    status = process.wait() => return status.map(Some),
+                    r = &mut sending => {
+                        if let Err(e) = r {
+                            tracing::warn!(camera = %self.camera.id, error = %e, "cannot send the live stream");
+                        }
+                        return process.wait().await.map(Some);
+                    }
                     () = &mut feeding, if !fed => fed = true,
                 }
             }
@@ -548,28 +565,32 @@ impl Streaming {
 /// stream of every camera, and when each controller was last heard from.
 pub struct Rtcp {
     port: u16,
+    /// Live view's RTP and RTCP leave from here too, so the controller hears from the port it
+    /// was told.
+    socket: Arc<UdpSocket>,
     heard: Mutex<HashMap<IpAddr, Instant>>,
 }
 
 impl Rtcp {
     /// Binds `address`; port 0 lets the kernel choose.
-    pub async fn bind(address: SocketAddr) -> std::io::Result<(Arc<Self>, UdpSocket)> {
+    pub async fn bind(address: SocketAddr) -> std::io::Result<Arc<Self>> {
         let socket = crate::net::udp_socket(address)?;
         let port = socket.local_addr()?.port();
-        let rtcp = Arc::new(Self {
+        Ok(Arc::new(Self {
             port,
+            socket: Arc::new(socket),
             heard: Mutex::new(HashMap::new()),
-        });
-        Ok((rtcp, socket))
+        }))
     }
 
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// Notes who sends RTCP to `socket`, until `shutdown`. The packets themselves are not needed:
-    /// that they arrive says the controller is still watching.
-    pub async fn listen(self: Arc<Self>, socket: UdpSocket, shutdown: CancellationToken) {
+    /// Notes who sends RTCP to the socket, until `shutdown`. The packets themselves are not
+    /// needed: that they arrive says the controller is still watching.
+    pub async fn listen(self: Arc<Self>, shutdown: CancellationToken) {
+        let socket = self.socket.clone();
         let mut buf = [0u8; 1500];
         loop {
             tokio::select! {
@@ -606,6 +627,53 @@ impl Rtcp {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Instant>> {
         self.heard.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Where a stream's RTP goes.
+struct Outputs {
+    video: Output,
+    audio: Option<Output>,
+}
+
+/// Sends the fragmented MP4 ffmpeg writes to `stdout` over RTP, with a sender report each second,
+/// until ffmpeg closes it.
+async fn send(
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
+    socket: &Arc<UdpSocket>,
+    outputs: &Outputs,
+) -> Result<(), SendError> {
+    let mut live = rtp::Live::new(socket.clone(), &outputs.video, outputs.audio.as_ref());
+    let mut splitter = Splitter::default();
+    let mut reports = tokio::time::interval(Duration::from_secs(1));
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = tokio::select! {
+            r = stdout.read(&mut buf) => r?,
+            _ = reports.tick() => {
+                live.report().await;
+                continue;
+            }
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        for segment in splitter.push(&buf[..n])? {
+            match segment {
+                Segment::Init(init) => live.init(&init)?,
+                Segment::Fragment(fragment) => live.fragment(&fragment).await,
+            }
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SendError {
+    #[error("reading ffmpeg: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Mp4(#[from] crate::media::mp4::Error),
+    #[error(transparent)]
+    Unsendable(#[from] rtp::Unsendable),
 }
 
 /// The SupportedVideoStreamConfiguration value: H.264 at every offered size.

@@ -108,8 +108,8 @@ in
           "video"
         ];
 
-        # ffmpeg's arguments carry the cameras' logins and the streams' SRTP keys: keep other
-        # users from reading them in /proc.
+        # ffmpeg's arguments carry the cameras' logins: keep other users from reading them in
+        # /proc.
         ProtectProc = "invisible";
         ProcSubset = "pid";
         DevicePolicy = "closed";
