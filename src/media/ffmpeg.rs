@@ -66,6 +66,8 @@ pub struct Live {
     pub bitrate_kbps: u16,
     pub profile: Profile,
     pub level: Level,
+    /// The camera's video passed through as it is: the size, rate and encoding above go unused.
+    pub copy: bool,
     /// The camera's audio, beside the video, if the input has it and HomeKit asked.
     pub audio: Option<LiveAudio>,
 }
@@ -119,16 +121,23 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
         Input::Camera(url) => {
             a.extend(input_flags(url));
             a.extend(["-fflags", "nobuffer", "-flags", "low_delay"].map(String::from));
-            a.extend(decode_flags(hwaccel));
+            if !live.copy {
+                a.extend(decode_flags(hwaccel));
+            }
             a.extend(["-i".to_string(), url.clone()]);
         }
         Input::Prebuffer { skip } => {
             // `low_delay` stops the decoder's threads holding frames back, which would delay
             // the first picture by as many frames as there are threads.
             a.extend(["-flags", "low_delay"].map(String::from));
-            a.extend(decode_flags(hwaccel));
+            if !live.copy {
+                a.extend(decode_flags(hwaccel));
+            }
             a.extend(["-f", "mp4", "-i", "pipe:0"].map(String::from));
-            a.extend(["-ss".to_string(), format!("{:.3}", skip.as_secs_f64())]);
+            // Copied video can only start at a keyframe: the bridge catches up instead.
+            if !live.copy {
+                a.extend(["-ss".to_string(), format!("{:.3}", skip.as_secs_f64())]);
+            }
         }
     }
     a.extend(["-map", "0:v:0"].map(String::from));
@@ -136,16 +145,20 @@ pub fn live_args(hwaccel: HwAccel, live: &Live) -> Vec<String> {
         a.extend(["-map", "0:a:0"].map(String::from));
     }
     a.extend(["-sn", "-dn"].map(String::from));
-    a.extend(encode(
-        hwaccel,
-        live.width,
-        live.height,
-        Fit::Within,
-        live.profile,
-    ));
-    let fps = live.fps.max(1);
-    let kbps = u32::from(live.bitrate_kbps.max(100));
-    a.extend(rate(live.level, fps, u32::from(fps) * 2, kbps));
+    if live.copy {
+        a.extend(["-c:v", "copy"].map(String::from));
+    } else {
+        a.extend(encode(
+            hwaccel,
+            live.width,
+            live.height,
+            Fit::Within,
+            live.profile,
+        ));
+        let fps = live.fps.max(1);
+        let kbps = u32::from(live.bitrate_kbps.max(100));
+        a.extend(rate(live.level, fps, u32::from(fps) * 2, kbps));
+    }
     if let Some(audio) = &live.audio {
         a.extend([
             "-c:a".into(),
@@ -518,6 +531,7 @@ mod tests {
             bitrate_kbps: 299,
             profile: Profile::Main,
             level: Level::L3_1,
+            copy: false,
             audio: None,
         }
     }
@@ -575,6 +589,32 @@ mod tests {
             eq(1),
             "video and audio together"
         );
+    }
+
+    #[gtest]
+    fn passes_the_video_through() {
+        let live = Live {
+            input: Input::Prebuffer {
+                skip: std::time::Duration::from_millis(600),
+            },
+            copy: true,
+            audio: Some(LiveAudio {
+                sample_rate: 16_000,
+                bitrate_kbps: 24,
+                packet_ms: 20,
+            }),
+            ..live()
+        };
+        let args = live_args(HwAccel::Vaapi, &live);
+        expect_that!(after(&args, "-c:v"), some(eq("copy")));
+        expect_that!(after(&args, "-c:a"), some(eq("libopus")));
+        expect_that!(
+            args,
+            not(contains(eq("-ss"))),
+            "copied video starts at its keyframe"
+        );
+        expect_that!(args, not(contains(eq("-hwaccel"))), "nothing to decode");
+        expect_that!(args, not(contains(eq("-b:v"))));
     }
 
     #[gtest]

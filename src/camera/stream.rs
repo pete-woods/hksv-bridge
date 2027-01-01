@@ -380,9 +380,11 @@ impl Streaming {
             return Err(Status::Communication);
         };
         let feed = self.prebuffer.as_ref().and_then(|p| p.live());
+        let copy = self.passes_through(&video, &sources);
         let (name, stream, input) = match (&feed, &sources.sub) {
             // The prebuffer's newest keyframe starts the stream at once; the frames since it
-            // are decoded but not sent, so the stream is not behind.
+            // are decoded but not sent (or, passed through, sent quickly), so the stream is
+            // not behind.
             (Some(feed), _) => (
                 "prebuffer",
                 &sources.main,
@@ -391,7 +393,9 @@ impl Streaming {
                 },
             ),
             (None, Some(sub))
-                if sub.width >= u32::from(video.width) && sub.height >= u32::from(video.height) =>
+                if !copy
+                    && sub.width >= u32::from(video.width)
+                    && sub.height >= u32::from(video.height) =>
             {
                 ("sub", sub, Input::Camera(sub.url.clone()))
             }
@@ -449,8 +453,20 @@ impl Streaming {
             bitrate_kbps: video.bitrate_kbps,
             profile: video.profile,
             level: video.level,
+            copy,
             audio: audio_output.map(|(_, a)| a),
         };
+        // Copied video from the prebuffer needs no ffmpeg unless there is audio to convert.
+        let pipeline = if copy && feed.is_some() && live.audio.is_none() {
+            Pipeline::Direct
+        } else {
+            Pipeline::Ffmpeg(live)
+        };
+        let catch_up = match (&feed, copy) {
+            (Some(feed), true) => feed.age,
+            _ => Duration::ZERO,
+        };
+        let has_live_audio = outputs.audio.is_some();
         let cancel = self.shutdown.child_token();
         session.video = Some(video);
         session.selected_audio = audio;
@@ -468,80 +484,70 @@ impl Streaming {
             height = video.height,
             fps,
             kbps = video.bitrate_kbps,
-            audio = live.audio.is_some(),
+            audio = has_live_audio,
+            video = if copy { "copy" } else { "transcode" },
+            ffmpeg = matches!(pipeline, Pipeline::Ffmpeg(_)),
             "live stream started"
         );
         let this = self.clone();
-        self.tasks.spawn(async move {
-            this.stream(id, generation, live, outputs, feed, controller, cancel)
-                .await
-        });
+        let stream = Stream {
+            id,
+            generation,
+            pipeline,
+            outputs,
+            feed,
+            catch_up,
+            controller,
+            cancel,
+        };
+        self.tasks.spawn(async move { this.stream(stream).await });
         Ok(None)
     }
 
-    /// Runs one stream until it is cancelled, ffmpeg exits, or the controller goes quiet.
-    #[allow(clippy::too_many_arguments)]
-    async fn stream(
-        self: Arc<Self>,
-        id: [u8; 16],
-        generation: u64,
-        live: Live,
-        outputs: Outputs,
-        feed: Option<Feed>,
-        controller: IpAddr,
-        cancel: CancellationToken,
-    ) {
-        let args = ffmpeg::live_args(self.ffmpeg.hwaccel, &live);
-        let secrets = [self.camera.password.expose()];
-        let ffmpeg = async {
-            let pipes = Pipes {
-                stdin: feed.is_some(),
-                stdout: true,
-            };
-            let mut process = Process::spawn(
-                &self.ffmpeg,
-                &args,
-                pipes,
-                &secrets,
-                &self.camera.id,
-                "live",
-            )?;
-            let stdin = process.stdin();
-            let stdout = process
-                .stdout()
-                .ok_or_else(|| std::io::Error::other("ffmpeg's stdout is missing"))?;
-            let mut feeding = std::pin::pin!(async {
-                match (feed, stdin) {
-                    (Some(feed), Some(stdin)) => prebuffer::feed(stdin, feed, cancel.clone()).await,
-                    _ => std::future::pending().await,
+    /// Whether a stream passes the camera's H.264 through rather than re-encoding it.
+    fn passes_through(&self, video: &Video, sources: &Sources) -> bool {
+        let codec = &sources.main.codec;
+        // Without ONVIF the codec is not known; the stream ends if it is not H.264.
+        let h264 = codec.is_empty() || codec.eq_ignore_ascii_case("h264");
+        h264 && match self.camera.transcode {
+            config::Transcode::Always => false,
+            config::Transcode::Never => true,
+            config::Transcode::Auto => video.height >= AUTO_PASSTHROUGH_HEIGHT,
+        }
+    }
+
+    /// Runs one stream until it is cancelled, its source ends, or the controller goes quiet.
+    async fn stream(self: Arc<Self>, stream: Stream) {
+        let Stream {
+            id,
+            generation,
+            pipeline,
+            outputs,
+            feed,
+            catch_up,
+            controller,
+            cancel,
+        } = stream;
+        let run = async {
+            match pipeline {
+                Pipeline::Ffmpeg(live) => {
+                    self.run_ffmpeg(live, &outputs, feed, catch_up, &cancel)
+                        .await
                 }
-            });
-            let mut sending = std::pin::pin!(send(stdout, &self.rtcp.socket, &outputs));
-            // When the prebuffer stops, stdin closes and ffmpeg finishes.
-            let mut fed = false;
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => {
-                        process.kill().await;
-                        return std::io::Result::Ok(None);
-                    }
-                    r = &mut sending => {
-                        if let Err(e) = r {
-                            tracing::warn!(camera = %self.camera.id, error = %e, "cannot send the live stream");
-                        }
-                        return process.wait().await.map(Some);
-                    }
-                    () = &mut feeding, if !fed => fed = true,
-                }
+                Pipeline::Direct => match feed {
+                    Some(feed) => self.run_direct(feed, &outputs, catch_up, &cancel).await,
+                    None => Ended::Failed("no prebuffer to pass through".into()),
+                },
             }
         };
         let camera = self.camera.id.as_str();
         let session = hex(&id);
         tokio::select! {
-            result = ffmpeg => match result {
-                Ok(None) => tracing::debug!(camera, session, "live stream stopped"),
-                Ok(Some(status)) => tracing::warn!(camera, session, %status, "ffmpeg ended the live stream"),
-                Err(e) => tracing::warn!(camera, session, error = %e, path = %self.ffmpeg.path.display(), "could not run ffmpeg"),
+            ended = run => match ended {
+                Ended::Stopped => tracing::debug!(camera, session, "live stream stopped"),
+                Ended::Exited(status) => tracing::warn!(camera, session, %status, "ffmpeg ended the live stream"),
+                Ended::PrebufferRestarted => tracing::info!(camera, session, "live stream ended: the prebuffer restarted"),
+                Ended::Failed(e) => tracing::warn!(camera, session, error = %e, "live stream failed"),
             },
             () = self.rtcp.quiet(controller) => {
                 tracing::info!(camera, session, "live stream timed out: no RTCP from the controller");
@@ -553,6 +559,110 @@ impl Streaming {
             && s.generation == generation
         {
             s.running = None;
+        }
+    }
+
+    /// An ffmpeg transcodes (or copies) to fragmented MP4, which the bridge sends.
+    async fn run_ffmpeg(
+        &self,
+        live: Live,
+        outputs: &Outputs,
+        feed: Option<Feed>,
+        catch_up: Duration,
+        cancel: &CancellationToken,
+    ) -> Ended {
+        let args = ffmpeg::live_args(self.ffmpeg.hwaccel, &live);
+        let secrets = [self.camera.password.expose()];
+        let pipes = Pipes {
+            stdin: feed.is_some(),
+            stdout: true,
+        };
+        let mut process = match Process::spawn(
+            &self.ffmpeg,
+            &args,
+            pipes,
+            &secrets,
+            &self.camera.id,
+            "live",
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ended::Failed(format!("could not run {}: {e}", self.ffmpeg.path.display()));
+            }
+        };
+        let stdin = process.stdin();
+        let Some(stdout) = process.stdout() else {
+            return Ended::Failed("ffmpeg's stdout is missing".into());
+        };
+        let mut feeding = std::pin::pin!(async {
+            match (feed, stdin) {
+                (Some(feed), Some(stdin)) => prebuffer::feed(stdin, feed, cancel.clone()).await,
+                _ => std::future::pending().await,
+            }
+        });
+        let mut sending = std::pin::pin!(send(stdout, &self.rtcp.socket, outputs, catch_up));
+        // When the prebuffer stops, stdin closes and ffmpeg finishes.
+        let mut fed = false;
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    process.kill().await;
+                    return Ended::Stopped;
+                }
+                r = &mut sending => {
+                    if let Err(e) = r {
+                        process.kill().await;
+                        return Ended::Failed(e.to_string());
+                    }
+                    return match process.wait().await {
+                        Ok(status) => Ended::Exited(status),
+                        Err(e) => Ended::Failed(e.to_string()),
+                    };
+                }
+                () = &mut feeding, if !fed => fed = true,
+            }
+        }
+    }
+
+    /// The prebuffer's fragments, passed through as they are: no ffmpeg at all.
+    async fn run_direct(
+        &self,
+        mut feed: Feed,
+        outputs: &Outputs,
+        catch_up: Duration,
+        cancel: &CancellationToken,
+    ) -> Ended {
+        let mut live = rtp::Live::new(
+            self.rtcp.socket.clone(),
+            &outputs.video,
+            outputs.audio.as_ref(),
+            catch_up,
+        );
+        if let Err(e) = live.init(&feed.init) {
+            return Ended::Failed(e.to_string());
+        }
+        let mut reports = tokio::time::interval(Duration::from_secs(1));
+        let mut backlog = std::mem::take(&mut feed.backlog).into_iter();
+        loop {
+            let fragment = match backlog.next() {
+                Some(f) => f,
+                None => tokio::select! {
+                    () = cancel.cancelled() => return Ended::Stopped,
+                    _ = reports.tick() => {
+                        live.report().await;
+                        continue;
+                    }
+                    f = feed.live.recv() => match f {
+                        Ok(f) => f,
+                        // Fell too far behind, or the prebuffer restarted and needs a new init.
+                        Err(_) => return Ended::PrebufferRestarted,
+                    },
+                },
+            };
+            tokio::select! {
+                () = cancel.cancelled() => return Ended::Stopped,
+                () = live.fragment(&fragment) => {}
+            }
         }
     }
 
@@ -629,6 +739,39 @@ impl Rtcp {
     }
 }
 
+/// `transcode: auto` passes through views at least this tall: what Home asks for on the home
+/// network; away from home it asks for much less.
+const AUTO_PASSTHROUGH_HEIGHT: u16 = 720;
+
+/// A live stream about to run.
+struct Stream {
+    id: [u8; 16],
+    generation: u64,
+    pipeline: Pipeline,
+    outputs: Outputs,
+    feed: Option<Feed>,
+    /// How much of the start is old and to be sent quickly.
+    catch_up: Duration,
+    controller: IpAddr,
+    cancel: CancellationToken,
+}
+
+/// What makes a stream's media.
+enum Pipeline {
+    /// An ffmpeg, transcoding or copying.
+    Ffmpeg(Live),
+    /// The prebuffer's fragments, straight to RTP.
+    Direct,
+}
+
+/// How a stream ended.
+enum Ended {
+    Stopped,
+    Exited(std::process::ExitStatus),
+    PrebufferRestarted,
+    Failed(String),
+}
+
 /// Where a stream's RTP goes.
 struct Outputs {
     video: Output,
@@ -641,8 +784,14 @@ async fn send(
     mut stdout: impl tokio::io::AsyncRead + Unpin,
     socket: &Arc<UdpSocket>,
     outputs: &Outputs,
+    catch_up: Duration,
 ) -> Result<(), SendError> {
-    let mut live = rtp::Live::new(socket.clone(), &outputs.video, outputs.audio.as_ref());
+    let mut live = rtp::Live::new(
+        socket.clone(),
+        &outputs.video,
+        outputs.audio.as_ref(),
+        catch_up,
+    );
     let mut splitter = Splitter::default();
     let mut reports = tokio::time::interval(Duration::from_secs(1));
     let mut buf = vec![0u8; 64 * 1024];

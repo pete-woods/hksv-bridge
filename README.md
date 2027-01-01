@@ -22,7 +22,8 @@ URLs, and Xiongmai cameras (iCSee, XMEye) report motion over their own DVRIP pro
 - **Camera on/off** from the Home app: turning the camera off ends live views and recordings and
   refuses snapshots.
 - **Many cameras**, each with its own pairing, port and identity.
-- **Hardware encoding** with Intel VAAPI (Quick Sync), or libx264 in software.
+- **Hardware encoding** with Intel VAAPI (Quick Sync), or libx264 in software; or, with
+  `transcode`, the camera's own H.264 passed through to live view, untouched (experimental).
 - A **Nix flake** with a package and a hardened NixOS module.
 
 The HomeKit side (pairing, the encrypted sessions, the accessory database, mDNS, the HomeKit Data

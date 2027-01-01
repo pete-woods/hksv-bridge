@@ -396,6 +396,7 @@ mod tests {
             dvrip_port: 34567,
             motion_topics: crate::motion::Topics::default(),
             audio: true,
+            transcode: config::Transcode::Always,
             motion_hold: Duration::from_secs(10),
         };
         expect_that!(

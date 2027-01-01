@@ -117,6 +117,8 @@ pub struct Camera {
     pub motion_topics: crate::motion::Topics,
     /// Whether the camera's audio goes to live view and recordings.
     pub audio: bool,
+    /// Whether the camera's H.264 is re-encoded for HomeKit, or passed through as it is.
+    pub transcode: Transcode,
     /// How long `MotionDetected` stays on after the camera's last motion event.
     pub motion_hold: Duration,
 }
@@ -165,6 +167,20 @@ pub struct Streams {
     pub sub: Option<String>,
     /// A URL that returns a JPEG.
     pub snapshot: Option<String>,
+}
+
+/// Whether the camera's video is re-encoded to what HomeKit asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transcode {
+    /// Always re-encoded, to the size and bitrate HomeKit asks for.
+    #[default]
+    Always,
+    /// Passed through for full-size views (720p and up, as Home asks on the home network),
+    /// re-encoded for the small ones it asks for away from home.
+    Auto,
+    /// Passed through whatever HomeKit asks for.
+    Never,
 }
 
 /// Where motion events come from.
@@ -344,6 +360,8 @@ struct CameraSpec {
     /// default list.
     motion_topics: Option<Vec<String>>,
     audio: Option<bool>,
+    #[serde(default)]
+    transcode: Transcode,
     /// Seconds.
     motion_hold: Option<u64>,
 }
@@ -389,6 +407,7 @@ fn camera(id: String, spec: CameraSpec) -> Result<Camera, Error> {
             .map(crate::motion::Topics::new)
             .unwrap_or_default(),
         audio: spec.audio.unwrap_or(true),
+        transcode: spec.transcode,
         motion_hold: Duration::from_secs(spec.motion_hold.unwrap_or(10)),
     })
 }
@@ -427,6 +446,11 @@ mod tests {
         expect_that!(cam.password.expose(), eq("hunter2"));
         expect_true!(cam.onvif);
         expect_true!(cam.audio, "audio is on by default");
+        expect_that!(
+            cam.transcode,
+            eq(Transcode::Always),
+            "transcoding is the default"
+        );
         expect_that!(cam.events, eq(Events::Onvif));
         expect_that!(cam.onvif_url(), eq("http://10.0.0.2/onvif/device_service"));
         expect_that!(cfg.port(0), eq(51830));
@@ -438,12 +462,13 @@ mod tests {
     #[gtest]
     fn parses_a_camera_without_onvif() -> Result<()> {
         let cfg = Config::parse(
-            "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      onvif: false\n      audio: false\n      streams:\n        main: rtsp://h/0\n",
+            "cameras:\n  - a:\n      address: h\n      username: u\n      password: p\n      onvif: false\n      audio: false\n      transcode: never\n      streams:\n        main: rtsp://h/0\n",
         )
         .or_fail()?;
         let cam = &cfg.cameras[0];
         expect_false!(cam.onvif);
         expect_false!(cam.audio);
+        expect_that!(cam.transcode, eq(Transcode::Never));
         expect_that!(cam.events, eq(Events::None), "no ONVIF, so no ONVIF events");
         expect_that!(cam.dvrip_port, eq(34567));
         expect_that!(cam.streams.main, some(eq("rtsp://h/0")));
@@ -544,6 +569,7 @@ mod tests {
             dvrip_port: 34567,
             motion_topics: crate::motion::Topics::default(),
             audio: true,
+            transcode: Transcode::Always,
             motion_hold: Duration::from_secs(10),
         };
         expect_that!(

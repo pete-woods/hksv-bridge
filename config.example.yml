@@ -42,6 +42,14 @@ cameras:
       # Whether the camera's audio goes to live view and recordings (default true). A camera
       # without a microphone needs nothing here: recordings with audio on get silence.
       # audio: false
+      # Whether the camera's H.264 is re-encoded to what HomeKit asks for (experimental):
+      #   always (default): re-encoded to the size and bitrate asked for.
+      #   auto: passed through for views of 720p and up, as Home asks for at home; re-encoded
+      #     for the small views it asks for away from home.
+      #   never: passed through whatever is asked.
+      # Passed through, live view gets the camera's own size and bitrate: set the camera to
+      # H.264 with a keyframe every second or two, and turn off H.264+/Smart Codec and SVC.
+      # transcode: auto
       # Seconds MotionDetected stays on after the last motion event.
       # motion_hold: 10
       # Whether the camera speaks ONVIF (default true). Without it, give streams.main (and

@@ -290,6 +290,150 @@ async fn streams_audio_from_the_prebuffer() -> Result<()> {
     Ok(())
 }
 
+/// The fake camera's H.264: Constrained Baseline, at level 3.1. A transcoded stream has the
+/// profile and level HomeKit asks for instead.
+const CAMERA_PROFILE: u8 = 66;
+const CAMERA_LEVEL: u8 = 31;
+const MAIN_PROFILE: u8 = 77;
+
+#[gtest]
+#[tokio::test]
+async fn passes_the_cameras_video_through_from_the_prebuffer() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "      transcode: never\n")
+        .start()
+        .await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    hub::turn_on(&mut session, &doc, 1280, 720)
+        .await
+        .or_fail()?;
+    bridge.wait_for_log("prebuffer full").await;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+
+    let asked = tokio::time::Instant::now();
+    select(&mut session, &doc, 1, Some((640, 360)), 2)
+        .await
+        .or_fail()?;
+    let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(
+        asked.elapsed(),
+        lt(Duration::from_secs(2)),
+        "the keyframe comes from the prebuffer at once"
+    );
+    expect_that!(seen.nal_types, superset_of([NAL_SPS, NAL_PPS, NAL_IDR]));
+    expect_that!(
+        seen.sps.get(1),
+        some(eq(&CAMERA_PROFILE)),
+        "the camera's own SPS, not the Main profile asked for"
+    );
+    expect_that!(
+        seen.sps.get(3),
+        some(eq(&CAMERA_LEVEL)),
+        "the camera's level, not the 4.0 asked for"
+    );
+    let started = bridge.wait_for_log("live stream started").await;
+    expect_that!(started, contains_substring("video=\"copy\""));
+    expect_that!(
+        started,
+        contains_substring("ffmpeg=false"),
+        "nothing to convert, so no ffmpeg"
+    );
+    expect_that!(
+        camera.calls("main.ts"),
+        eq(1),
+        "the prebuffer's connection only"
+    );
+
+    select(&mut session, &doc, 0, None, 0).await.or_fail()?;
+    expect_true!(
+        quiet(&rtp, Duration::from_secs(2), Duration::from_secs(10)).await,
+        "no video arrives after the stream ends"
+    );
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn passes_the_cameras_video_through_without_a_prebuffer() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "      transcode: never\n")
+        .start()
+        .await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+
+    select(&mut session, &doc, 1, Some((320, 180)), 0)
+        .await
+        .or_fail()?;
+    let seen = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(seen.sps.get(1), some(eq(&CAMERA_PROFILE)));
+    let started = bridge.wait_for_log("live stream started").await;
+    expect_that!(started, contains_substring("video=\"copy\""));
+    expect_that!(started, contains_substring("source=\"main\""));
+    expect_that!(
+        camera.calls("sub.ts"),
+        eq(0),
+        "passed through, the stream is the main one even for a small view"
+    );
+    bridge.stop().await;
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn transcodes_small_views_and_passes_big_ones_through_on_auto() -> Result<()> {
+    let camera = FakeCamera::start().await;
+    let bridge = Config::for_camera(&camera, PASSWORD, "      transcode: auto\n")
+        .start()
+        .await;
+    let (doc, mut session) = connect(&bridge).await.or_fail()?;
+    let rtp = UdpSocket::bind("127.0.0.1:0").await.or_fail()?;
+
+    // Away from home, Home asks for something small.
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+    select(&mut session, &doc, 1, Some((320, 180)), 0)
+        .await
+        .or_fail()?;
+    let small = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(
+        small.sps.get(1),
+        some(eq(&MAIN_PROFILE)),
+        "re-encoded as asked"
+    );
+    bridge.wait_for_log("video=\"transcode\"").await;
+    select(&mut session, &doc, 0, None, 0).await.or_fail()?;
+    bridge
+        .wait_for_log("live stream ended by the controller")
+        .await;
+    expect_true!(quiet(&rtp, Duration::from_secs(1), Duration::from_secs(10)).await);
+
+    // At home, a full-size view.
+    let endpoints = setup_endpoints(&mut session, &doc, &rtp).await.or_fail()?;
+    let ssrc = controller::get(&endpoints, 6).map(|b| le32(&b)).or_fail()?;
+    select(&mut session, &doc, 1, Some((1280, 720)), 2)
+        .await
+        .or_fail()?;
+    let big = receive_video(&rtp, ssrc, Duration::from_secs(20))
+        .await
+        .or_fail()?;
+    expect_that!(big.sps.get(1), some(eq(&CAMERA_PROFILE)), "passed through");
+    bridge.wait_for_log("video=\"copy\"").await;
+    bridge.stop().await;
+    Ok(())
+}
+
 #[gtest]
 #[tokio::test]
 async fn streams_from_a_camera_without_onvif() -> Result<()> {

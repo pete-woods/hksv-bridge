@@ -154,9 +154,9 @@ impl Sender {
         }
     }
 
-    /// The RTP timestamp for `time` ticks of a track counting `timescale` a second.
-    pub fn timestamp(&self, time: u64, timescale: u32) -> u32 {
-        let ticks = u128::from(time) * u128::from(self.clock) / u128::from(timescale.max(1));
+    /// The RTP timestamp `seconds` after the stream's start.
+    pub fn timestamp(&self, seconds: f64) -> u32 {
+        let ticks = (seconds.max(0.0) * f64::from(self.clock)).round() as u64;
         self.offset.wrapping_add(ticks as u32)
     }
 
@@ -223,6 +223,36 @@ pub struct Live {
     video: Sender,
     audio: Option<Sender>,
     tracks: Option<Tracks>,
+    clock: Clock,
+}
+
+/// How long the catch-up at the start plays, as a share of the media it covers.
+const CATCH_UP_SPEED: f64 = 0.1;
+
+/// Maps the media's times to the RTP clock and to when to send, with a catch-up at the start.
+///
+/// A stream passed through from the prebuffer starts at its newest keyframe, which can be a
+/// second old. The first `catch_up` of media is sent ten times as fast, its timestamps squeezed
+/// to match, so the viewer plays it as a quick skip forward and is then live, not behind.
+struct Clock {
+    catch_up: f64,
+    /// The first sample's time, in seconds, and when it was sent.
+    origin: Option<(f64, Instant)>,
+}
+
+impl Clock {
+    /// The RTP time, in seconds from the start, for media `seconds` into the stream, and how
+    /// long after the start to send it, if it is waiting.
+    fn map(&mut self, seconds: f64) -> (f64, Option<std::time::Duration>) {
+        let (origin, started) = *self.origin.get_or_insert((seconds, Instant::now()));
+        let rel = (seconds - origin).max(0.0);
+        if rel >= self.catch_up {
+            return (rel - self.catch_up * (1.0 - CATCH_UP_SPEED), None);
+        }
+        let squeezed = rel * CATCH_UP_SPEED;
+        let due = std::time::Duration::from_secs_f64(squeezed);
+        (squeezed, Some(due.saturating_sub(started.elapsed())))
+    }
 }
 
 /// The tracks of the MP4 being sent.
@@ -234,11 +264,22 @@ struct Tracks {
 }
 
 impl Live {
-    pub fn new(socket: Arc<UdpSocket>, video: &Output, audio: Option<&Output>) -> Self {
+    /// `catch_up`: how much of the start is already old, to be sent quickly; zero for a
+    /// transcoded stream, which ffmpeg starts at now.
+    pub fn new(
+        socket: Arc<UdpSocket>,
+        video: &Output,
+        audio: Option<&Output>,
+        catch_up: std::time::Duration,
+    ) -> Self {
         Self {
             video: Sender::new(socket.clone(), video, VIDEO_CLOCK),
             audio: audio.map(|a| Sender::new(socket, a, OPUS_CLOCK)),
             tracks: None,
+            clock: Clock {
+                catch_up: catch_up.as_secs_f64(),
+                origin: None,
+            },
         }
     }
 
@@ -266,15 +307,27 @@ impl Live {
             return;
         };
         for sample in mp4::samples(fragment, &tracks.init) {
-            let time = sample.presentation_time();
+            let timescale = if sample.track == tracks.video.0 {
+                tracks.video.1
+            } else if let Some((id, timescale)) = tracks.audio
+                && sample.track == id
+                && self.audio.is_some()
+            {
+                timescale
+            } else {
+                continue;
+            };
+            let seconds = sample.presentation_time() as f64 / f64::from(timescale.max(1));
+            let (rtp_seconds, wait) = self.clock.map(seconds);
+            if let Some(wait) = wait.filter(|w| !w.is_zero()) {
+                tokio::time::sleep(wait).await;
+            }
             if sample.track == tracks.video.0 {
                 let nals = h264_nals(sample.data, &tracks.video.2, sample.keyframe);
-                let timestamp = self.video.timestamp(time, tracks.video.1);
+                let timestamp = self.video.timestamp(rtp_seconds);
                 self.video.h264(&nals, timestamp).await;
-            } else if let (Some((id, timescale)), Some(audio)) = (tracks.audio, &mut self.audio)
-                && sample.track == id
-            {
-                let timestamp = audio.timestamp(time, timescale);
+            } else if let Some(audio) = &mut self.audio {
+                let timestamp = audio.timestamp(rtp_seconds);
                 audio.opus(sample.data, timestamp).await;
             }
         }
@@ -395,6 +448,34 @@ mod tests {
         );
         expect_that!(packets[0][8..12].to_vec(), eq(7u32.to_be_bytes().to_vec()));
         expect_that!(packets[0][1] & 0x7f, eq(99));
+    }
+
+    #[gtest]
+    #[tokio::test(start_paused = true)]
+    async fn squeezes_the_catch_up_then_runs_at_real_time() {
+        let mut clock = Clock {
+            catch_up: 1.0,
+            origin: None,
+        };
+        let (start, wait) = clock.map(100.0);
+        expect_that!(start, eq(0.0));
+        expect_that!(wait, some(eq(std::time::Duration::ZERO)));
+        let (half, wait) = clock.map(100.5);
+        expect_that!(
+            half,
+            near(0.05, 1e-9),
+            "half the catch-up, at ten times speed"
+        );
+        expect_that!(wait, some(eq(std::time::Duration::from_millis(50))));
+        let (live, wait) = clock.map(101.0);
+        expect_that!(
+            live,
+            near(0.1, 1e-9),
+            "the catch-up took a tenth of its length"
+        );
+        expect_that!(wait, none(), "live media goes at once");
+        let (later, _) = clock.map(102.0);
+        expect_that!(later - live, near(1.0, 1e-9), "then a second is a second");
     }
 
     #[gtest]
